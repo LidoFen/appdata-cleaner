@@ -915,6 +915,67 @@ def make_app() -> QApplication:
     return app
 
 
+APP_ID = "LidoFen.AppDataCleaner"
+
+
+def set_window_app_id(window) -> bool:
+    """Give the window its own taskbar button and icon.
+
+    The process-wide SetCurrentProcessExplicitAppUserModelID is ignored when
+    Python comes from the Microsoft Store (a packaged app): Windows then groups
+    the window under "Python 3.12 (Windowed)" with Python's icon. Setting the
+    ID on the window itself (PKEY_AppUserModel_ID) works for any Python.
+    Must run before the window is first shown.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                        ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+        def guid(d1, d2, d3, *d4):
+            return GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*d4))
+
+        class PROPERTYKEY(ctypes.Structure):
+            _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+        class PROPVARIANT(ctypes.Structure):
+            _fields_ = [("vt", wintypes.USHORT), ("r1", wintypes.WORD), ("r2", wintypes.WORD),
+                        ("r3", wintypes.WORD), ("pwszVal", ctypes.c_wchar_p), ("pad", ctypes.c_void_p)]
+
+        iid_property_store = guid(0x886D8EEB, 0x8CF2, 0x4446, 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99)
+        pkey_app_id = PROPERTYKEY(guid(0x9F4C2855, 0x9F79, 0x4B39,
+                                       0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3), 5)
+        store = ctypes.c_void_p()
+        shell32 = ctypes.windll.shell32
+        shell32.SHGetPropertyStoreForWindow.argtypes = [wintypes.HWND, ctypes.POINTER(GUID),
+                                                       ctypes.POINTER(ctypes.c_void_p)]
+        hr = shell32.SHGetPropertyStoreForWindow(int(window.winId()), ctypes.byref(iid_property_store),
+                                                 ctypes.byref(store))
+        if hr != 0 or not store:
+            return False
+        vtable = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0],
+                             ctypes.POINTER(ctypes.c_void_p))
+        HRESULT = ctypes.c_long
+        set_value = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY),
+                                       ctypes.POINTER(PROPVARIANT))(vtable[6])
+        commit = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p)(vtable[7])
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])
+        value = PROPVARIANT(vt=31, pwszVal=APP_ID)  # VT_LPWSTR
+        try:
+            hr = set_value(store, ctypes.byref(pkey_app_id), ctypes.byref(value))
+            if hr == 0:
+                hr = commit(store)
+        finally:
+            release(store)
+        return hr == 0
+    except Exception:
+        return False
+
+
 def show_admin_error():
     app = make_app()
     theme.apply(app)
@@ -930,7 +991,7 @@ def show_admin_error():
 def main():
     if sys.platform == "win32":
         try:  # own taskbar entry and icon instead of python.exe's
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AppDataCleaner")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
         except Exception:
             pass
     admin_status = is_admin()
@@ -946,6 +1007,7 @@ def main():
 
     app = make_app()
     window = MainWindow()
+    set_window_app_id(window)  # before show(): the taskbar button is made then
     window.show()
     sys.exit(app.exec())
 

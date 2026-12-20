@@ -30,7 +30,11 @@ A Windows tool that finds the cache, temp, log and crash-dump junk that apps lea
 
 ## Download
 
-There is no release of this version yet. The [upstream releases](https://github.com/Hermesiss/appdata-cleaner/releases) are the original 1.0.0 app, without the features above. To get this version, run it from source or build the `.exe` yourself (see below).
+Get `AppDataCleaner.exe` from the [latest release](https://github.com/LidoFen/appdata-cleaner/releases/latest). It is a single file: no install and no Python needed. Right-click it → **Run as administrator**.
+
+Windows SmartScreen may warn about it because the file is not signed: click **More info** → **Run anyway**.
+
+You can also run it from source or build the `.exe` yourself (see below).
 
 ## Usage
 
@@ -54,6 +58,19 @@ Right-click `run.bat` → **Run as administrator**. The first run creates a `ven
 2. Run `build.bat`. It installs PyInstaller into `venv\` if needed and builds a single windowed file, `dist\AppDataCleaner.exe`, with the app icon
 
 `build_simple.bat` runs `build_app.py` instead, which builds the same single file and also adds the version info from `version_info.txt` and leaves out unused modules.
+
+### Publishing a release
+
+Push a version tag and GitHub builds the `.exe` and publishes it as a release:
+
+```
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+Or, from the GitHub website or app: **Releases** → **Draft a new release**, type a new tag such as `v1.1.0`, and publish. The `.exe` is attached a few minutes later.
+
+The workflow is `.github/workflows/release.yml`. It runs the same PyInstaller command as `build.bat`. Pull requests build the `.exe` too, so a broken build shows up before you tag; that copy is under the run's **Artifacts** and is not released.
 
 ## Development
 

@@ -1,37 +1,73 @@
 # AppData Cleaner GUI
-# Requires: PySide6 (or install PyQt5 and adjust imports accordingly)
+# Requires: PySide6, humanize
 
-import os
-import sys
-import shutil
 import ctypes
+import os
+import shutil
+import subprocess
+import sys
 import time
-from humanize import naturalsize  # pip install humanize
+from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, QThread, Signal, QModelIndex, QSortFilterProxyModel
-from PySide6.QtGui import QAction, QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import QHeaderView
+from datetime import datetime
+
+from humanize import naturalsize, naturaltime
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QRectF,
+    QSettings,
+    QSortFilterProxyModel,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFileIconProvider,
+    QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
+    QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
-    QPushButton,
     QProgressBar,
-    QSlider,
+    QPushButton,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
+import theme
 from scanner import Scanner, default_bases, to_long_path
 
-# -------------------------------------------------------------------------
+
+def human(n: int) -> str:
+    return naturalsize(n, binary=True)
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+# ----------------------------------------------------------------- workers
 class ScanWorker(QThread):
-    progress = Signal(int)
-    current_path = Signal(str)
-    items_found = Signal(list)  # batch of (path, size_human, size_bytes, kind)
+    # batch of (path, size_human, size_bytes, kind, newest_mtime, files)
+    items_found = Signal(list)
+    progress = Signal(int)  # items found so far
+    current_path = Signal(str)  # folder being read
     finished = Signal(int)  # total count
 
     BATCH_SECONDS = 0.15
@@ -40,10 +76,12 @@ class ScanWorker(QThread):
         super().__init__()
         self.scanner = Scanner(base_paths, max_depth)
         self.stats = self.scanner.stats
+        self.stopped = False
         self._batch = []
         self._last_flush = 0.0
 
     def stop(self):
+        self.stopped = True
         self.scanner.stop()
 
     def run(self):
@@ -54,7 +92,8 @@ class ScanWorker(QThread):
         self.finished.emit(self.stats.items)
 
     def _on_item(self, item):
-        self._batch.append((item.path, naturalsize(item.size, binary=True), item.size, item.kind))
+        self._batch.append((item.path, human(item.size), int(item.size), item.kind,
+                            float(getattr(item, "newest_mtime", 0.0)), int(item.files)))
         if time.perf_counter() - self._last_flush >= self.BATCH_SECONDS:
             self._flush()
 
@@ -70,302 +109,783 @@ class ScanWorker(QThread):
             self.progress.emit(self.stats.items)
 
 
-class SortFilterProxyModel(QSortFilterProxyModel):
-    def lessThan(self, left, right):
-        # Special handling for the Size column (column 2)
-        if left.column() == 2:
-            left_data = self.sourceModel().data(left, Qt.UserRole)
-            right_data = self.sourceModel().data(right, Qt.UserRole)
-            if left_data is not None and right_data is not None:
-                return left_data < right_data
-        # Default string comparison for other columns
-        return super().lessThan(left, right)
+def move_to_recycle_bin(path: str) -> None:
+    """Send one file or folder to the Windows Recycle Bin, or raise OSError."""
+    if sys.platform != "win32":
+        raise OSError("The Recycle Bin is only available on Windows")
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_uint16),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 3
+    FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 0x4, 0x10, 0x40, 0x400
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = os.path.abspath(path) + "\0"  # the API wants a double-NUL list
+    op.fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI
+    result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if result != 0 or op.fAnyOperationsAborted:
+        raise OSError(f"Windows could not recycle it (code {result:#x})")
+
+
+def delete_permanently(path: str) -> None:
+    target = to_long_path(path)
+    if os.path.isdir(target) and not os.path.islink(target):
+        shutil.rmtree(target, ignore_errors=True)
+    else:
+        os.remove(target)
 
 
 class DeleteWorker(QThread):
     progress = Signal(int)
-    finished = Signal()
+    finished = Signal(list, list)  # deleted paths, [(path, reason)] failed
 
-    def __init__(self, paths):
+    def __init__(self, paths, permanent):
         super().__init__()
         self.paths = paths
+        self.permanent = permanent
 
     def run(self):
+        deleted, failed = [], []
+        remove = delete_permanently if self.permanent else move_to_recycle_bin
         for idx, p in enumerate(self.paths, 1):
-            target = to_long_path(p)
             try:
-                if os.path.isdir(target) and not os.path.islink(target):
-                    shutil.rmtree(target, ignore_errors=True)
+                remove(p)
+            except OSError as e:
+                failed.append((p, e.strerror or str(e)))
+            else:
+                if os.path.lexists(to_long_path(p)):
+                    failed.append((p, "Some files are in use or protected"))
                 else:
-                    os.remove(target)
-            except OSError:
-                pass
+                    deleted.append(p)
             self.progress.emit(idx)
-        self.finished.emit()
+        self.finished.emit(deleted, failed)
+
+
+# ------------------------------------------------------------------- model
+@dataclass
+class Row:
+    path: str
+    name: str
+    location: str
+    size: int
+    kind: str  # "dir" or "file"
+    mtime: float = 0.0  # newest change inside, epoch seconds (0 = unknown)
+    files: int = 1
+    checked: bool = False
+
+
+SORT_ROLE = Qt.UserRole + 1
+PATH_ROLE = Qt.UserRole + 2
+RATIO_ROLE = Qt.UserRole + 3
+
+COL_CHECK, COL_NAME, COL_LOCATION, COL_CHANGED, COL_FILES, COL_SIZE = range(6)
+
+
+class ResultsModel(QAbstractTableModel):
+    """The junk found by a scan; keeps running totals so nothing is re-summed."""
+
+    totalsChanged = Signal()
+    HEADERS = ("", "Name", "Location", "Last changed", "Files", "Size")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rows: list[Row] = []
+        self.bases: list[str] = []
+        self.total_bytes = 0
+        self.checked_bytes = 0
+        self.checked_count = 0
+        self.dir_count = 0
+        self.max_size = 1
+        icons = QFileIconProvider()
+        self._icons = {"dir": icons.icon(QFileIconProvider.Folder),
+                       "file": icons.icon(QFileIconProvider.File)}
+
+    # -- Qt API -------------------------------------------------------------
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal:
+            if role == Qt.DisplayRole:
+                return self.HEADERS[section]
+            if role == Qt.TextAlignmentRole and section in (COL_FILES, COL_SIZE):
+                return int(Qt.AlignRight | Qt.AlignVCenter)
+        return None
+
+    def flags(self, index):
+        f = Qt.ItemIsEnabled | Qt.ItemIsSelectable
+        if index.column() == COL_CHECK:
+            f |= Qt.ItemIsUserCheckable
+        return f
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self.rows[index.row()]
+        col = index.column()
+        if role == Qt.DisplayRole:
+            if col == COL_NAME:
+                return row.name
+            if col == COL_LOCATION:
+                return row.location
+            if col == COL_CHANGED:
+                return naturaltime(datetime.fromtimestamp(row.mtime)) if row.mtime else "—"
+            if col == COL_FILES:
+                return f"{row.files:,}"
+            if col == COL_SIZE:
+                return human(row.size)
+        elif role == Qt.CheckStateRole and col == COL_CHECK:
+            return Qt.Checked if row.checked else Qt.Unchecked
+        elif role == Qt.DecorationRole and col == COL_NAME:
+            return self._icons[row.kind]
+        elif role == Qt.ToolTipRole:
+            if col in (COL_NAME, COL_LOCATION):
+                return row.path
+            if col == COL_CHANGED and row.mtime:
+                return datetime.fromtimestamp(row.mtime).strftime("%Y-%m-%d %H:%M")
+            if col == COL_SIZE:
+                return f"{row.size:,} bytes on disk"
+        elif role == Qt.TextAlignmentRole and col in (COL_FILES, COL_SIZE):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        elif role == SORT_ROLE:
+            if col == COL_CHECK:
+                return int(row.checked)
+            if col == COL_NAME:
+                return row.name.lower()
+            if col == COL_LOCATION:
+                return row.location.lower()
+            if col == COL_CHANGED:
+                return row.mtime
+            if col == COL_FILES:
+                return row.files
+            return row.size
+        elif role == PATH_ROLE:
+            return row.path
+        elif role == RATIO_ROLE:
+            return row.size / self.max_size
+        return None
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if role != Qt.CheckStateRole or index.column() != COL_CHECK:
+            return False
+        checked = Qt.CheckState(value) == Qt.Checked
+        self.set_checked([index.row()], checked)
+        return True
+
+    # -- our API --------------------------------------------------------------
+    def clear(self):
+        self.beginResetModel()
+        self.rows = []
+        self.total_bytes = self.checked_bytes = self.checked_count = self.dir_count = 0
+        self.max_size = 1
+        self.endResetModel()
+        self.totalsChanged.emit()
+
+    def location_of(self, path: str) -> str:
+        """Parent folder, shown from the AppData folder down (e.g. Local › Google › Chrome)."""
+        parent = os.path.dirname(path)
+        for base in self.bases:
+            if parent == base or parent.startswith(base.rstrip("\\/") + os.sep):
+                rel = os.path.relpath(parent, os.path.dirname(base))
+                return rel.replace(os.sep, "  ›  ")
+        return parent
+
+    def add(self, batch):
+        if not batch:
+            return
+        first = len(self.rows)
+        self.beginInsertRows(QModelIndex(), first, first + len(batch) - 1)
+        for path, _, size, kind, mtime, files in batch:
+            self.rows.append(Row(path, os.path.basename(path), self.location_of(path),
+                                 size, kind, mtime, files))
+            self.total_bytes += size
+            self.dir_count += kind == "dir"
+        self.endInsertRows()
+        new_max = max(self.max_size, max(b[2] for b in batch))
+        if new_max != self.max_size:
+            self.max_size = new_max
+            self._changed(COL_SIZE)
+        self.totalsChanged.emit()
+
+    def set_checked(self, rows, checked: bool):
+        changed = False
+        for r in rows:
+            row = self.rows[r]
+            if row.checked != checked:
+                row.checked = checked
+                sign = 1 if checked else -1
+                self.checked_bytes += sign * row.size
+                self.checked_count += sign
+                changed = True
+        if changed:
+            self._changed(COL_CHECK)
+            self.totalsChanged.emit()
+
+    def checked_paths(self):
+        return [r.path for r in self.rows if r.checked]
+
+    def remove_paths(self, paths):
+        gone = set(paths)
+        if not gone:
+            return
+        self.beginResetModel()
+        self.rows = [r for r in self.rows if r.path not in gone]
+        self.total_bytes = sum(r.size for r in self.rows)
+        self.checked_bytes = sum(r.size for r in self.rows if r.checked)
+        self.checked_count = sum(r.checked for r in self.rows)
+        self.dir_count = sum(r.kind == "dir" for r in self.rows)
+        self.max_size = max((r.size for r in self.rows), default=1) or 1
+        self.endResetModel()
+        self.totalsChanged.emit()
+
+    def _changed(self, col):
+        if self.rows:
+            self.dataChanged.emit(self.index(0, col), self.index(len(self.rows) - 1, col))
+
+
+class FilterProxy(QSortFilterProxyModel):
+    """Text filter on the full path, plus an All / Folders / Files filter."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.kind = None  # None, "dir" or "file"
+        self.needle = ""
+        self.setSortRole(SORT_ROLE)
+
+    def _refilter(self, apply):
+        if hasattr(self, "beginFilterChange"):  # Qt 6.9+
+            self.beginFilterChange()
+            apply()
+            self.endFilterChange()
+        else:
+            apply()
+            self.invalidateFilter()
+
+    def set_text(self, text):
+        self._refilter(lambda: setattr(self, "needle", text.strip().lower()))
+
+    def set_kind(self, kind):
+        self._refilter(lambda: setattr(self, "kind", kind))
+
+    def filterAcceptsRow(self, source_row, source_parent):
+        row = self.sourceModel().rows[source_row]
+        if self.kind and row.kind != self.kind:
+            return False
+        return not self.needle or self.needle in row.path.lower()
+
+
+class SizeDelegate(QStyledItemDelegate):
+    """Size text with a thin bar showing how big it is next to the largest item."""
+
+    def __init__(self, accent: QColor, track: QColor, parent=None):
+        super().__init__(parent)
+        self.accent, self.track = accent, track
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        ratio = index.data(RATIO_ROLE) or 0.0
+        r = option.rect.adjusted(10, 0, -10, 0)
+        bar = QRectF(r.left(), r.bottom() - 7, r.width(), 3)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self.track)
+        painter.drawRoundedRect(bar, 1.5, 1.5)
+        if ratio > 0:
+            painter.setBrush(self.accent)
+            painter.drawRoundedRect(QRectF(bar.left(), bar.top(), max(3.0, bar.width() * ratio), 3), 1.5, 1.5)
+        painter.restore()
+
+
+# ------------------------------------------------------------------ window
+def _label(text="", name=None):
+    w = QLabel(text)
+    if name:
+        w.setObjectName(name)
+    return w
+
+
+class StatCard(QFrame):
+    def __init__(self, caption, accent=False):
+        super().__init__()
+        self.setObjectName("card")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(2)
+        lay.addWidget(_label(caption.upper(), "cardCaption"))
+        self.value = _label("—", "cardValueAccent" if accent else "cardValue")
+        self.detail = _label("", "muted")
+        lay.addWidget(self.value)
+        lay.addWidget(self.detail)
+
+    def set(self, value, detail=""):
+        self.value.setText(value)
+        self.detail.setText(detail)
 
 
 class MainWindow(QMainWindow):
+    DEPTHS = [0, 1, 2, 3, 4, 5, 6, 8, 10]
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AppData Cleaner")
-        self.resize(900, 600)
-
-        # UI Elements
-        self.scan_btn = QPushButton("Scan")
-        self.select_all_btn = QPushButton("Select All")
-        self.deselect_all_btn = QPushButton("Deselect All")
-        self.delete_btn = QPushButton("Delete Selected")
-        self.delete_btn.setStyleSheet("QPushButton { background:red; color:white; }")
-        self.delete_btn.setEnabled(False)
-
-        # Depth slider
-        self.depth_label = QLabel("Depth: ∞")
-        self.depth_slider = QSlider(Qt.Horizontal)
-        self.depth_slider.setMinimum(0)
-        self.depth_slider.setMaximum(10)
-        self.depth_slider.setValue(0)  # 0 = unlimited
-        self.depth_slider.setFixedWidth(100)
-        self.depth_slider.valueChanged.connect(self.update_depth_label)
-
-        # Size info label
-        self.size_info_label = QLabel("")
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setVisible(False)
-
-        self.table = QTableView()
-        self.source_model = QStandardItemModel(0, 3)
-        self.source_model.setHorizontalHeaderLabels(["✔", "Path", "Size"])
-        
-        # Setup proxy model for sorting
-        self.proxy_model = SortFilterProxyModel()
-        self.proxy_model.setSourceModel(self.source_model)
-        
-        self.table.setModel(self.proxy_model)
-        self.table.setSortingEnabled(True)
-        self.table.setColumnWidth(0, 40)
-        self.table.setColumnWidth(2, 100)  # Size column
-        self.table.horizontalHeader().setStretchLastSection(False)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)  # Path column
-        self.table.setSelectionBehavior(QTableView.SelectRows)
-        
-        # Sort by size (column 2) in descending order by default
-        self.table.sortByColumn(2, Qt.DescendingOrder)
-
-        self.status_label = QLabel("Ready")
-
-        # Layout
-        top_layout = QHBoxLayout()
-        top_layout.addWidget(self.scan_btn)
-        top_layout.addWidget(self.select_all_btn)
-        top_layout.addWidget(self.deselect_all_btn)
-        top_layout.addWidget(self.depth_label)
-        top_layout.addWidget(self.depth_slider)
-        top_layout.addStretch()
-        top_layout.addWidget(self.progress_bar)
-
-        bottom_layout = QHBoxLayout()
-        bottom_layout.addWidget(self.status_label)
-        bottom_layout.addStretch()
-        bottom_layout.addWidget(self.size_info_label)
-        bottom_layout.addWidget(self.delete_btn)
-
-        main_layout = QVBoxLayout()
-        main_layout.addLayout(top_layout)
-        main_layout.addWidget(self.table)
-        main_layout.addLayout(bottom_layout)
-
-        container = QWidget()
-        container.setLayout(main_layout)
-        self.setCentralWidget(container)
-
-        # Connections
-        self.scan_btn.clicked.connect(self.start_scan)
-        self.select_all_btn.clicked.connect(self.select_all)
-        self.deselect_all_btn.clicked.connect(self.deselect_all)
-        self.delete_btn.clicked.connect(self.start_delete)
-        self.source_model.itemChanged.connect(self.update_totals)
-
+        self.resize(1080, 720)
+        self.setMinimumSize(760, 520)
+        self.settings = QSettings("AppDataCleaner", "AppDataCleaner")
         self.scan_worker = None
         self.delete_worker = None
-        self._bulk_update = False  # skip per-row total updates during bulk changes
-        self._total_found = 0
+        self.last_scan = None  # (seconds, dirs, errors, stopped)
 
-        # No initial scan - user will click button when ready
+        self.model = ResultsModel(self)
+        self.proxy = FilterProxy(self)
+        self.proxy.setSourceModel(self.model)
 
-    def update_depth_label(self, value):
-        if value == 0:
-            self.depth_label.setText("Depth: ∞")
+        root = QWidget()
+        page = QVBoxLayout(root)
+        page.setContentsMargins(24, 20, 24, 16)
+        page.setSpacing(16)
+        page.addLayout(self._build_header())
+        page.addLayout(self._build_cards())
+        page.addLayout(self._build_toolbar())
+        page.addWidget(self._build_results(), 1)
+        page.addLayout(self._build_footer())
+        self.setCentralWidget(root)
+
+        self._build_shortcuts()
+        self.model.totalsChanged.connect(self.update_totals)
+        self.apply_theme()
+        app = QApplication.instance()
+        if hasattr(app.styleHints(), "colorSchemeChanged"):
+            app.styleHints().colorSchemeChanged.connect(lambda *_: QTimer.singleShot(0, self.apply_theme))
+
+        geometry = self.settings.value("geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        self.update_totals()
+        self._set_busy(False)
+
+    # -- building -------------------------------------------------------------
+    def _build_header(self):
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(_label("AppData Cleaner", "title"))
+        titles.addWidget(_label("Finds cache, temp, log and crash-dump folders and files "
+                                "in Roaming, Local and LocalLow.", "subtitle"))
+
+        self.depth_combo = QComboBox()
+        for d in self.DEPTHS:
+            self.depth_combo.addItem("All levels" if d == 0 else f"{d} level{'s' if d > 1 else ''} deep", d)
+        saved = int(self.settings.value("depth", 0))
+        self.depth_combo.setCurrentIndex(self.DEPTHS.index(saved) if saved in self.DEPTHS else 0)
+        self.depth_combo.setToolTip("How deep inside each AppData folder to look")
+        self.depth_combo.setMinimumWidth(150)
+
+        self.scan_btn = QPushButton("Scan")
+        self.scan_btn.setObjectName("primary")
+        self.scan_btn.setToolTip("Scan (F5)")
+        self.scan_btn.setMinimumWidth(110)
+        self.scan_btn.clicked.connect(self.toggle_scan)
+
+        row = QHBoxLayout()
+        row.addLayout(titles, 1)
+        row.addWidget(_label("Search depth", "muted"))
+        row.addWidget(self.depth_combo)
+        row.addSpacing(8)
+        row.addWidget(self.scan_btn)
+        return row
+
+    def _build_cards(self):
+        self.found_card = StatCard("Junk found", accent=True)
+        self.selected_card = StatCard("Selected")
+        self.scan_card = StatCard("Last scan")
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        for c in (self.found_card, self.selected_card, self.scan_card):
+            row.addWidget(c, 1)
+        return row
+
+    def _build_toolbar(self):
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter by name or path   (Ctrl+F)")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setMaximumWidth(420)
+        self.filter_edit.textChanged.connect(self._on_filter)
+
+        self.kind_group = QButtonGroup(self)
+        kinds = QHBoxLayout()
+        kinds.setSpacing(0)
+        for i, (text, kind) in enumerate((("All", None), ("Folders", "dir"), ("Files", "file"))):
+            b = QPushButton(text)
+            b.setObjectName("segment")
+            b.setCheckable(True)
+            b.setProperty("first", i == 0)
+            b.setProperty("last", i == 2)
+            b.setProperty("kind", kind)
+            b.setChecked(i == 0)
+            self.kind_group.addButton(b, i)
+            kinds.addWidget(b)
+        self.kind_group.idClicked.connect(self._on_kind)
+
+        self.select_all_btn = QPushButton("Select all")
+        self.select_all_btn.setObjectName("flat")
+        self.select_all_btn.setToolTip("Tick every item shown")
+        self.select_all_btn.clicked.connect(self.select_all)
+        self.deselect_all_btn = QPushButton("Select none")
+        self.deselect_all_btn.setObjectName("flat")
+        self.deselect_all_btn.clicked.connect(self.deselect_all)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(self.filter_edit, 1)
+        row.addLayout(kinds)
+        row.addStretch()
+        row.addWidget(self.select_all_btn)
+        row.addWidget(self.deselect_all_btn)
+        return row
+
+    def _build_results(self):
+        self.table = QTableView()
+        self.table.setModel(self.proxy)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(COL_SIZE, Qt.DescendingOrder)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideMiddle)
+        self.table.setMouseTracking(True)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        h = self.table.horizontalHeader()
+        h.setHighlightSections(False)
+        h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        h.setSectionResizeMode(COL_CHECK, QHeaderView.Fixed)
+        h.setSectionResizeMode(COL_NAME, QHeaderView.Interactive)
+        h.setSectionResizeMode(COL_LOCATION, QHeaderView.Stretch)
+        h.setSectionResizeMode(COL_CHANGED, QHeaderView.Interactive)
+        h.setSectionResizeMode(COL_FILES, QHeaderView.Interactive)
+        h.setSectionResizeMode(COL_SIZE, QHeaderView.Fixed)
+        self.table.setColumnWidth(COL_CHECK, 40)
+        self.table.setColumnWidth(COL_NAME, 220)
+        self.table.setColumnWidth(COL_CHANGED, 130)
+        self.table.setColumnWidth(COL_FILES, 80)
+        self.table.setColumnWidth(COL_SIZE, 130)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
+        self.table.doubleClicked.connect(lambda idx: self.open_location(idx))
+
+        table_card = QFrame()
+        table_card.setObjectName("tableCard")
+        lay = QVBoxLayout(table_card)
+        lay.setContentsMargins(1, 1, 1, 1)
+        lay.addWidget(self.table)
+
+        empty = QWidget()
+        el = QVBoxLayout(empty)
+        el.addStretch()
+        self.empty_glyph = _label("🧹", "emptyGlyph")
+        self.empty_title = _label("", "emptyTitle")
+        self.empty_text = _label("", "muted")
+        for w in (self.empty_glyph, self.empty_title, self.empty_text):
+            w.setAlignment(Qt.AlignCenter)
+            el.addWidget(w)
+        el.addStretch()
+        empty_card = QFrame()
+        empty_card.setObjectName("tableCard")
+        QVBoxLayout(empty_card).addWidget(empty)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(empty_card)
+        self.stack.addWidget(table_card)
+        return self.stack
+
+    def _build_footer(self):
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedWidth(160)
+        self.status_label = _label("Ready", "status")
+        self.status_label.setMinimumWidth(100)
+
+        self.permanent_box = QCheckBox("Delete permanently")
+        self.permanent_box.setToolTip("Skip the Recycle Bin. Use this when items are too large "
+                                      "or their paths too long for the Recycle Bin.")
+        self.permanent_box.toggled.connect(self._update_delete_button)
+
+        self.delete_btn = QPushButton("Move to Recycle Bin")
+        self.delete_btn.setObjectName("danger")
+        self.delete_btn.setToolTip("Delete the ticked items (Del)")
+        self.delete_btn.clicked.connect(self.start_delete)
+
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(self.progress_bar)
+        row.addWidget(self.status_label, 1)
+        row.addWidget(self.permanent_box)
+        row.addWidget(self.delete_btn)
+        return row
+
+    def _build_shortcuts(self):
+        QShortcut(QKeySequence(Qt.Key_F5), self, self.start_scan)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self.stop_scan)
+        QShortcut(QKeySequence.Find, self, lambda: (self.filter_edit.setFocus(), self.filter_edit.selectAll()))
+        QShortcut(QKeySequence.Delete, self.table, self.start_delete, context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence(Qt.Key_Space), self.table, self.toggle_selected_rows, context=Qt.WidgetShortcut)
+
+    def apply_theme(self):
+        forced = os.environ.get("APPDATA_CLEANER_THEME", "").lower()
+        dark = {"dark": True, "light": False}.get(forced)
+        tokens = theme.apply(QApplication.instance(), dark)
+        self.table.setItemDelegateForColumn(
+            COL_SIZE, SizeDelegate(QColor(tokens.accent), QColor(tokens.surface_alt), self.table))
+        theme.set_dark_title_bar(self, tokens.dark)
+
+    # -- state --------------------------------------------------------------
+    def _scanning(self):
+        return bool(self.scan_worker and self.scan_worker.isRunning())
+
+    def _deleting(self):
+        return bool(self.delete_worker and self.delete_worker.isRunning())
+
+    def _set_busy(self, busy):
+        scanning = self._scanning()
+        self.scan_btn.setText("Stop" if scanning else "Scan")
+        self.scan_btn.setToolTip("Stop the scan (Esc)" if scanning else "Scan (F5)")
+        self.scan_btn.setEnabled(not self._deleting())
+        self.depth_combo.setEnabled(not busy)
+        has_rows = self.model.rowCount() > 0
+        self.select_all_btn.setEnabled(not busy and has_rows)
+        self.deselect_all_btn.setEnabled(not busy and has_rows)
+        self.progress_bar.setVisible(busy)
+        self._update_delete_button()
+
+    def _update_delete_button(self, *_):
+        busy = self._scanning() or self._deleting()
+        self.delete_btn.setText("Delete permanently" if self.permanent_box.isChecked() else "Move to Recycle Bin")
+        self.delete_btn.setEnabled(not busy and self.model.checked_count > 0)
+
+    def _show_empty(self, title, text, glyph="🧹"):
+        self.empty_glyph.setText(glyph)
+        self.empty_title.setText(title)
+        self.empty_text.setText(text)
+        self.stack.setCurrentIndex(0)
+
+    def _refresh_view(self):
+        if self.model.rowCount():
+            self.stack.setCurrentIndex(1)
+        elif self._scanning():
+            self._show_empty("Scanning…", "Results appear here as soon as they are found.", "🔎")
+        elif self.last_scan is None:
+            self._show_empty("Nothing scanned yet", "Press Scan (F5) to look for junk in your AppData folders.")
         else:
-            self.depth_label.setText(f"Depth: {value}")
+            self._show_empty("Nothing to clean", "No cache, temp, log or crash-dump items were found.", "✨")
 
-    # ---------- Scanning --------------------------------------------------
+    def update_totals(self):
+        m = self.model
+        n = m.rowCount()
+        files = n - m.dir_count
+        self.found_card.set(human(m.total_bytes) if n else "—",
+                            f"{n:,} items · {plural(m.dir_count, 'folder')}, {plural(files, 'file')}" if n else "No results yet")
+        pct = f" · {m.checked_bytes / m.total_bytes:.0%} of found" if m.total_bytes and m.checked_count else ""
+        self.selected_card.set(human(m.checked_bytes) if m.checked_count else "—",
+                               f"{m.checked_count:,} items{pct}" if m.checked_count else "Tick items to clean them")
+        if self.last_scan:
+            secs, dirs, errors, stopped = self.last_scan
+            detail = f"{dirs:,} folders checked"
+            if errors:
+                detail += f" · {errors:,} unreadable"
+            self.scan_card.set(f"{secs:.1f} s" + (" (stopped)" if stopped else ""), detail)
+        elif not self._scanning():
+            self.scan_card.set("—", "Not scanned yet")
+        self._update_delete_button()
+        self._refresh_view()
+
+    # -- scanning -------------------------------------------------------------
+    def toggle_scan(self):
+        if self._scanning():
+            self.stop_scan()
+        else:
+            self.start_scan()
+
     def start_scan(self):
-        if self.scan_worker and self.scan_worker.isRunning():
+        if self._scanning() or self._deleting():
             return
-        self.source_model.removeRows(0, self.source_model.rowCount())
-        self.progress_bar.setVisible(False)  # Hide progress bar
-        self.status_label.setText("Scanning…")
-        self.size_info_label.setText("")  # Clear size info
-        self.delete_btn.setEnabled(False)  # Disable during scan
-        self.scan_btn.setEnabled(False)  # Disable scan button during scan
-        self.select_all_btn.setEnabled(False)  # Disable selection buttons during scan
-        self.deselect_all_btn.setEnabled(False)
-
         bases = default_bases()
-        max_depth = self.depth_slider.value()
-        self._total_found = 0
-        self.table.setSortingEnabled(False)  # re-sorting on every insert is slow
+        max_depth = self.depth_combo.currentData()
+        self.settings.setValue("depth", max_depth)
+        self.model.bases = bases
+        self.model.clear()
+        self.progress_bar.setRange(0, 0)  # busy indicator
+        self.status_label.setText("Starting scan…")
+        self.scan_card.set("…", "Scanning")
+        self._scan_started = time.perf_counter()
+
         self.scan_worker = ScanWorker(bases, max_depth)
-        self.scan_worker.progress.connect(lambda n: self.status_label.setText(f"Found {n} items"))
+        self.scan_worker.items_found.connect(self.model.add)
         self.scan_worker.current_path.connect(self._show_current_path)
-        self.scan_worker.items_found.connect(self.add_items_to_table)
         self.scan_worker.finished.connect(self.scan_finished)
         self.scan_worker.start()
+        self._set_busy(True)
+        self._refresh_view()
+
+    def stop_scan(self):
+        if self._scanning():
+            self.scan_worker.stop()
+            self.status_label.setText("Stopping…")
 
     def _show_current_path(self, path):
-        n = self.source_model.rowCount()
-        self.status_label.setText(f"Found {n} items · Scanning: {path}")
-
-    def add_items_to_table(self, batch):
-        for path, size_human, size_bytes, kind in batch:
-            checkbox_item = QStandardItem()
-            checkbox_item.setCheckable(True)
-            checkbox_item.setEditable(False)
-            path_item = QStandardItem(path if kind == "dir" else f"{path}  (file)")
-            path_item.setData(path, Qt.UserRole)
-            path_item.setEditable(False)
-            size_item = QStandardItem(size_human)
-            size_item.setEditable(False)
-            # Store the raw size in bytes as user data for calculations
-            size_item.setData(int(size_bytes), Qt.UserRole)
-            self.source_model.appendRow([checkbox_item, path_item, size_item])
-            self._total_found += int(size_bytes)
-        self.size_info_label.setText(f"[found {naturalsize(self._total_found, binary=True)}]")
+        dirs = self.scan_worker.stats.dirs_scanned if self.scan_worker else 0
+        elapsed = time.perf_counter() - self._scan_started
+        self.scan_card.set(f"{elapsed:.0f} s", f"{dirs:,} folders checked")
+        metrics = self.status_label.fontMetrics()
+        text = metrics.elidedText(f"Scanning {path}", Qt.ElideMiddle, max(200, self.status_label.width()))
+        self.status_label.setText(text)
+        self.status_label.setToolTip(path)
 
     def scan_finished(self, total_count):
-        self.table.setSortingEnabled(True)
-        self.scan_btn.setEnabled(True)  # Re-enable scan button
-        self.select_all_btn.setEnabled(True)  # Re-enable selection buttons
-        self.deselect_all_btn.setEnabled(True)
-        # Sort by size in descending order after scan completion
-        self.table.sortByColumn(2, Qt.DescendingOrder)
-        self.update_totals()  # Final update to enable delete button if something selected
-        stats = self.scan_worker.stats
-        msg = f"Scan completed in {stats.seconds:.1f} s. Found {total_count} items"
+        w = self.scan_worker
+        stats = w.stats
+        self.scan_worker.wait()
+        self.last_scan = (stats.seconds, stats.dirs_scanned, stats.errors, w.stopped)
+        msg = f"{'Scan stopped' if w.stopped else 'Scan completed'} in {stats.seconds:.1f} s. Found {total_count} items"
         if stats.errors:
             msg += f" ({stats.errors} could not be read)"
         self.status_label.setText(msg)
-
-    # ---------- Selection -------------------------------------------------
-    def select_all(self):
-        self._bulk_update = True
-        try:
-            for row in range(self.source_model.rowCount()):
-                self.source_model.item(row, 0).setCheckState(Qt.Checked)
-        finally:
-            self._bulk_update = False
+        self.status_label.setToolTip("")
+        self._set_busy(False)
         self.update_totals()
+
+    # -- selection ------------------------------------------------------------
+    def _visible_rows(self):
+        return [self.proxy.mapToSource(self.proxy.index(r, 0)).row() for r in range(self.proxy.rowCount())]
+
+    def select_all(self):
+        self.model.set_checked(self._visible_rows(), True)
 
     def deselect_all(self):
-        self._bulk_update = True
-        try:
-            for row in range(self.source_model.rowCount()):
-                self.source_model.item(row, 0).setCheckState(Qt.Unchecked)
-        finally:
-            self._bulk_update = False
-        self.update_totals()
+        self.model.set_checked(range(self.model.rowCount()), False)
 
-    def update_totals(self, *_):
-        if self._bulk_update:
+    def _selected_source_rows(self):
+        return sorted({self.proxy.mapToSource(i).row() for i in self.table.selectionModel().selectedRows()})
+
+    def toggle_selected_rows(self):
+        rows = self._selected_source_rows()
+        if rows:
+            check = not all(self.model.rows[r].checked for r in rows)
+            self.model.set_checked(rows, check)
+
+    def _on_filter(self, text):
+        self.proxy.set_text(text)
+
+    def _on_kind(self, button_id):
+        self.proxy.set_kind(self.kind_group.button(button_id).property("kind"))
+
+    # -- context menu ---------------------------------------------------------
+    def _context_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
             return
-        total_found = 0
-        total_selected = 0
-        selected_count = 0
-        
-        for row in range(self.source_model.rowCount()):
-            size_item = self.source_model.item(row, 2)
-            # Get the raw size in bytes from UserRole data
-            size_bytes = size_item.data(Qt.UserRole)
-            if size_bytes is None:
-                # Fallback to parsing the displayed text if no UserRole data
-                size_bytes = self._parse_size(size_item.text())
-            
-            total_found += size_bytes
-            if self.source_model.item(row, 0).checkState() == Qt.Checked:
-                total_selected += size_bytes
-                selected_count += 1
-        
-        found_h = naturalsize(total_found, binary=True)
-        selected_h = naturalsize(total_selected, binary=True)
-        
-        # Update status
-        row_count = self.source_model.rowCount()
-        if row_count > 0:
-            self.status_label.setText(f"Found {row_count} items")
-            self.size_info_label.setText(f"[{selected_h} / {found_h}]")
+        rows = self._selected_source_rows() or [self.proxy.mapToSource(index).row()]
+        path = self.proxy.data(index, PATH_ROLE)
+        menu = QMenu(self)
+        menu.addAction("Show in File Explorer", lambda: self.open_location(index))
+        menu.addAction("Copy path", lambda: QApplication.clipboard().setText(
+            "\n".join(self.model.rows[r].path for r in rows)))
+        menu.addSeparator()
+        menu.addAction("Tick" + (f" {len(rows)} items" if len(rows) > 1 else ""),
+                       lambda: self.model.set_checked(rows, True))
+        menu.addAction("Untick" + (f" {len(rows)} items" if len(rows) > 1 else ""),
+                       lambda: self.model.set_checked(rows, False))
+        menu.setToolTip(path)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def open_location(self, index):
+        path = self.proxy.data(index, PATH_ROLE)
+        if not path:
+            return
+        if sys.platform == "win32":
+            subprocess.Popen(f'explorer /select,"{path}"')
         else:
-            self.status_label.setText("Ready")
-            self.size_info_label.setText("")
-        
-        # Enable delete button if something is selected
-        self.delete_btn.setEnabled(total_selected > 0 and selected_count > 0)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
 
-    def _parse_size(self, human):
-        try:
-            multipliers = {
-                "B": 1, 
-                "Bytes": 1,
-                "KiB": 1024, 
-                "MiB": 1024**2, 
-                "GiB": 1024**3, 
-                "TiB": 1024**4,
-                "kB": 1000,
-                "MB": 1000**2,
-                "GB": 1000**3,
-                "TB": 1000**4
-            }
-            parts = human.split()
-            if len(parts) != 2:
-                return 0
-            number, unit = parts
-            return int(float(number) * multipliers.get(unit, 1))
-        except (ValueError, KeyError, IndexError):
-            return 0
-
-    # ---------- Deleting --------------------------------------------------
+    # -- deleting -------------------------------------------------------------
     def start_delete(self):
-        paths_to_delete = []
-        for row in range(self.source_model.rowCount()):
-            if self.source_model.item(row, 0).checkState() == Qt.Checked:
-                paths_to_delete.append(self.source_model.item(row, 1).data(Qt.UserRole))
-
-        if not paths_to_delete:
+        if self._scanning() or self._deleting():
+            return
+        paths = self.model.checked_paths()
+        if not paths:
+            return
+        permanent = self.permanent_box.isChecked()
+        size = human(self.model.checked_bytes)
+        box = QMessageBox(self)
+        box.setWindowTitle("Delete permanently" if permanent else "Move to Recycle Bin")
+        if permanent:
+            box.setIcon(QMessageBox.Warning)
+            box.setText(f"Permanently delete {len(paths):,} items ({size})?")
+            box.setInformativeText("They will not go to the Recycle Bin. This cannot be undone.")
+        else:
+            box.setIcon(QMessageBox.Question)
+            box.setText(f"Move {len(paths):,} items ({size}) to the Recycle Bin?")
+            box.setInformativeText("You can restore them from the Recycle Bin until you empty it.")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        box.button(QMessageBox.Yes).setText("Delete" if permanent else "Move to Recycle Bin")
+        if box.exec() != QMessageBox.Yes:
             return
 
-        reply = QMessageBox.question(
-            self,
-            "Confirm Deletion",
-            f"This will permanently delete {len(paths_to_delete)} items. Continue?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
-            return
-
-        self.delete_btn.setEnabled(False)
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, len(paths_to_delete))
-        self.status_label.setText("Deleting…")
-
-        self.delete_worker = DeleteWorker(paths_to_delete)
+        self.progress_bar.setRange(0, len(paths))
+        self.progress_bar.setValue(0)
+        self.status_label.setText(f"Deleting {len(paths):,} items…")
+        self.delete_worker = DeleteWorker(paths, permanent)
         self.delete_worker.progress.connect(self.progress_bar.setValue)
         self.delete_worker.finished.connect(self.deletion_finished)
         self.delete_worker.start()
+        self._set_busy(True)
 
-    def deletion_finished(self):
-        QMessageBox.information(self, "Done", "Selected items have been deleted.")
-        # Auto re-scan
-        self.start_scan()
+    def deletion_finished(self, deleted, failed):
+        self.delete_worker.wait()
+        done = set(deleted)
+        freed = sum(r.size for r in self.model.rows if r.path in done)
+        self.model.remove_paths(deleted)
+        self._set_busy(False)
+        msg = f"Freed {human(freed)} from {len(deleted):,} items."
+        if failed:
+            msg += f" {len(failed):,} could not be fully deleted."
+        self.status_label.setText(msg)
+        self.update_totals()
+        if failed:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("Some items were not deleted")
+            box.setText(f"{len(failed):,} items could not be fully deleted. They stay ticked in the list.")
+            box.setInformativeText("Files may be in use by a running app. Close it and try again"
+                                   + ("." if self.permanent_box.isChecked()
+                                      else ", or tick “Delete permanently” for items the Recycle Bin refuses."))
+            box.setDetailedText("\n".join(f"{p}\n    {reason}" for p, reason in failed))
+            box.exec()
+
+    # -- window -------------------------------------------------------------
+    def closeEvent(self, event):
+        self.settings.setValue("geometry", self.saveGeometry())
+        if self._scanning():
+            self.scan_worker.stop()
+            self.scan_worker.wait(3000)
+        if self._deleting():
+            self.delete_worker.wait()
+        super().closeEvent(event)
 
 
 # ----------------- Admin rights on Windows ------------------------------
@@ -376,14 +896,10 @@ def is_admin():
     except Exception:
         return False
 
+
 def show_admin_error():
-    """Show admin error with fallback methods"""
-    # Try to create QApplication first if it doesn't exist
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(sys.argv)
-    
-    # Create message box
+    app = QApplication.instance() or QApplication(sys.argv)
+    theme.apply(app)
     msg = QMessageBox()
     msg.setWindowTitle("Administrator Required")
     msg.setIcon(QMessageBox.Critical)
@@ -392,24 +908,30 @@ def show_admin_error():
     msg.setStandardButtons(QMessageBox.Ok)
     msg.exec()
 
-if __name__ == "__main__":
-    # Debug info for admin check
+
+def main():
+    if sys.platform == "win32":
+        try:  # own taskbar entry and icon instead of python.exe's
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AppDataCleaner")
+        except Exception:
+            pass
     admin_status = is_admin()
-    
-    # Debug mode - show admin status (remove this after testing)
-    debug_mode = "--debug" in sys.argv
-    if debug_mode:
-        app = QApplication(sys.argv)
-        QMessageBox.information(None, "Debug Info", 
-                               f"Platform: {sys.platform}\n"
-                               f"Admin Status: {admin_status}\n"
-                               f"Will show admin error: {sys.platform.startswith('win') and not admin_status}")
-    
+    if "--debug" in sys.argv:
+        app = QApplication.instance() or QApplication(sys.argv)
+        QMessageBox.information(None, "Debug Info",
+                                f"Platform: {sys.platform}\n"
+                                f"Admin Status: {admin_status}\n"
+                                f"Will show admin error: {sys.platform.startswith('win') and not admin_status}")
     if sys.platform.startswith("win") and not admin_status:
         show_admin_error()
         sys.exit(1)
 
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("AppData Cleaner")
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

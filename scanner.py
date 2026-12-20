@@ -16,16 +16,22 @@ How it walks:
   * any OS error on one folder or file is counted and skipped, never stops
     the scan;
   * uses extended-length paths on Windows, so paths over 260 characters work;
-  * uses os.scandir, whose entries already carry file type and (on Windows)
-    size, so most files cost no extra system call.
+  * on Windows lists folders with FindFirstFileExW in large-fetch mode
+    (see fsinfo.py), elsewhere with os.scandir.
+
+Sizes are the space really freed: bytes on disk (cluster rounding,
+compressed and sparse files), with hard-linked files counted once where
+the platform reports links cheaply. Each item also carries its logical
+size and the time anything inside it last changed.
 """
 
 import os
 import queue
 import re
-import stat
 import threading
 import time
+
+import fsinfo
 from dataclasses import dataclass, field
 
 IS_WINDOWS = os.name == "nt"
@@ -62,7 +68,8 @@ def is_junk_dir_name(name: str) -> bool:
 
 
 def is_junk_file_name(name: str) -> bool:
-    return os.path.splitext(name)[1].lower() in JUNK_FILE_EXTENSIONS
+    dot = name.rfind(".")  # same rule as os.path.splitext, but cheaper
+    return dot > 0 and name[dot:].lower() in JUNK_FILE_EXTENSIONS
 
 
 def to_long_path(path: str) -> str:
@@ -76,27 +83,14 @@ def to_display_path(path: str) -> str:
     return path[len(_LONG_PREFIX):] if path.startswith(_LONG_PREFIX) else path
 
 
-def _is_link(entry: os.DirEntry) -> bool:
-    """True for symlinks, junctions and any other reparse point."""
-    try:
-        if entry.is_symlink():
-            return True
-        if hasattr(entry, "is_junction") and entry.is_junction():
-            return True
-        if IS_WINDOWS:
-            attrs = entry.stat(follow_symlinks=False).st_file_attributes
-            return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-    except OSError:
-        return True  # can't tell, so don't follow it
-    return False
-
-
 @dataclass
 class Item:
     path: str  # display path (no \\?\ prefix)
-    size: int
+    size: int  # space freed by deleting it: bytes on disk, hard links counted once
     kind: str  # "dir" or "file"
     files: int = 1
+    apparent_size: int = 0  # sum of logical file sizes (what file properties show)
+    newest_mtime: float = 0.0  # last change of anything inside, seconds since epoch
 
 
 @dataclass
@@ -123,8 +117,11 @@ class Scanner:
     limit is still measured in full).
     """
 
-    def __init__(self, bases, max_depth=0, stop_event=None):
+    def __init__(self, bases, max_depth=0, stop_event=None, listing="auto"):
         self.bases = [to_long_path(b) for b in bases if b]
+        # "auto": Windows' own large-fetch listing on Windows, os.scandir elsewhere
+        self.listing, self._list_dir = fsinfo.pick_backend(listing)
+        self._seen_links = set()  # hard-linked files already counted
         self.max_depth = max_depth
         self.stop_event = stop_event or threading.Event()
         self.stats = ScanStats()
@@ -189,61 +186,64 @@ class Scanner:
             return to_descend
         self._current = path
         try:
-            entries = os.scandir(path)
+            for name, full, kind, size, disk, mtime, key in self._list_dir(path, is_junk_file_name):
+                if kind == fsinfo.LINK:
+                    self.stats.add(links_skipped=1)
+                elif kind == fsinfo.ERROR:
+                    self.stats.add(errors=1)
+                elif kind == fsinfo.DIR:
+                    if is_junk_dir_name(name):
+                        item = self.measure_dir(full)
+                        if item.apparent_size > 0:
+                            out.put(item)
+                    elif self.max_depth <= 0 or depth + 1 <= self.max_depth:
+                        to_descend.append(full)
+                elif size and is_junk_file_name(name):
+                    if self._first_time(key):
+                        out.put(Item(to_display_path(full), disk, "file", 1, size, mtime))
         except OSError:
             self.stats.add(errors=1)
-            return to_descend
         self.stats.add(dirs_scanned=1)
-        with entries:
-            while True:
-                try:
-                    entry = next(entries)
-                except StopIteration:
-                    break
-                except OSError:
-                    self.stats.add(errors=1)
-                    break
-                try:
-                    if _is_link(entry):
-                        self.stats.add(links_skipped=1)
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        if is_junk_dir_name(entry.name):
-                            size, files = self.dir_size(entry.path)
-                            if size > 0:
-                                out.put(Item(to_display_path(entry.path), size, "dir", files))
-                        elif self.max_depth <= 0 or depth + 1 <= self.max_depth:
-                            to_descend.append(entry.path)
-                    elif is_junk_file_name(entry.name):
-                        size = entry.stat(follow_symlinks=False).st_size
-                        if size > 0:
-                            out.put(Item(to_display_path(entry.path), size, "file"))
-                except OSError:
-                    self.stats.add(errors=1)
         return to_descend
 
-    def dir_size(self, top):
-        """Total bytes and file count under top, without following links."""
-        total = files = 0
+    def _first_time(self, link_key):
+        """False if this hard-linked file was already counted."""
+        if link_key is None:
+            return True
+        if link_key in self._seen_links:
+            return False
+        self._seen_links.add(link_key)
+        return True
+
+    def measure_dir(self, top):
+        """Item for a junk folder: disk size, logical size, file count, age."""
+        disk_total = apparent = files = 0
+        newest = 0.0
         stack = [top]
+        list_dir = self._list_dir
         while stack and not self.stop_event.is_set():
             path = stack.pop()
             try:
-                with os.scandir(path) as it:
-                    for entry in it:
-                        try:
-                            if _is_link(entry):
-                                continue
-                            if entry.is_dir(follow_symlinks=False):
-                                stack.append(entry.path)
-                            else:
-                                total += entry.stat(follow_symlinks=False).st_size
-                                files += 1
-                        except OSError:
-                            self.stats.add(errors=1)
+                for _n, full, kind, size, disk, mtime, key in list_dir(path):
+                    if kind == fsinfo.FILE:
+                        files += 1
+                        apparent += size
+                        if mtime > newest:
+                            newest = mtime
+                        if key is None or self._first_time(key):
+                            disk_total += disk
+                    elif kind == fsinfo.DIR:
+                        stack.append(full)
+                    elif kind == fsinfo.ERROR:
+                        self.stats.add(errors=1)
             except OSError:
                 self.stats.add(errors=1)
-        return total, files
+        return Item(to_display_path(top), disk_total, "dir", files, apparent, newest)
+
+    def dir_size(self, top):
+        """Disk bytes and file count under top (kept for callers of the old API)."""
+        item = self.measure_dir(top)
+        return item.size, item.files
 
 
 def default_bases():

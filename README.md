@@ -11,6 +11,9 @@ A simple GUI tool to clean up Windows AppData folders.
 - Finds loose junk files (`.log`, `.dmp`, `.tmp`, ...) outside junk folders
 - Never follows symlinks or junctions, so nothing is counted twice and link loops can't trap the scan
 - Keeps going past unreadable folders and paths longer than 260 characters
+- Sizes are the space actually freed: bytes on disk (cluster rounding, compressed and sparse files), hard-linked files counted once where the OS reports them cheaply
+- Records when anything inside each item last changed, so old caches stand out
+- On Windows, lists folders with `FindFirstFileExW` in large-fetch mode (`fsinfo.py`); compare it with `os.scandir` via `tools/scan_benchmark.py --real`
 - Shows sizes and allows selective deletion
 - Requires Administrator privileges
 

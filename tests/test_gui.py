@@ -46,7 +46,11 @@ def test_scan_select_delete(app, tmp_path, monkeypatch):
 
     win.select_all()
     assert win.delete_btn.isEnabled()
-    assert "3.9 KiB / 3.9 KiB" in win.size_info_label.text()
+    total = sum(win.source_model.item(r, 2).data(appdata_cleaner.Qt.UserRole)
+                for r in range(win.source_model.rowCount()))
+    assert total >= 4000  # bytes on disk, at least the 4 x 1000 bytes written
+    human = appdata_cleaner.naturalsize(total, binary=True)
+    assert f"{human} / {human}" in win.size_info_label.text()
 
     win.start_delete()
     wait_for(app, win.delete_worker)

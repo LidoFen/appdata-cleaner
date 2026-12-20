@@ -122,7 +122,7 @@ def run_scan(bases, depth):
     stats = {"current_path_signals": 0, "progress_signals": 0, "finished": False}
     if hasattr(worker, "items_found"):  # batched API
         worker.items_found.connect(
-            lambda batch: found.extend((p, int(sz)) for p, _h, sz, _k in batch), Qt.DirectConnection
+            lambda batch: found.extend((b[0], int(b[2])) for b in batch), Qt.DirectConnection
         )
     else:  # original one-signal-per-folder API
         worker.folder_found.connect(
@@ -231,17 +231,43 @@ def format_report(r) -> str:
 
 
 def real_mode(args):
-    from scanner import default_bases
+    """Scan the real AppData with each listing backend, read only."""
+    import fsinfo
+    from scanner import Scanner, default_bases
+
     bases = default_bases()
     if not bases:
         sys.exit("No AppData folders found (this mode is for Windows).")
-    found, stats, elapsed, error = run_scan(bases, args.depth)
-    total = sum(s for _, s in found)
-    print(f"Depth {args.depth} | {elapsed:.2f} s | scan error: {error or 'none'}")
-    print(f"Reported {len(found)} items totalling {total / (1024 ** 2):.1f} MiB")
-    print(f"GUI 'current path' signals: {stats['current_path_signals']}")
-    for path, size in sorted(found, key=lambda x: -x[1])[: args.top]:
-        print(f"  {size / (1024 ** 2):9.1f} MiB  {path}")
+    backends = ["scandir", "win32"] if fsinfo.IS_WINDOWS else ["scandir"]
+    if args.listing != "both":
+        backends = [args.listing]
+    mib = 1024 ** 2
+    runs = {}
+    # Two rounds, alternating, so neither backend gets all the warm cache
+    for _round in range(2 if len(backends) > 1 else 1):
+        for backend in backends:
+            items = []
+            scanner = Scanner(bases, args.depth, listing=backend)
+            stats = scanner.scan(items.append)
+            best = runs.get(backend)
+            if best is None or stats.seconds < best[0]:
+                runs[backend] = (stats.seconds, items, stats, scanner.listing)
+    for backend, (secs, items, stats, used) in runs.items():
+        disk = sum(i.size for i in items)
+        apparent = sum(i.apparent_size for i in items)
+        print(f"[{used}] depth {args.depth or 'unlimited'} | {secs:.2f} s | {len(items)} items | "
+              f"{disk / mib:,.1f} MiB on disk ({apparent / mib:,.1f} MiB file sizes) | "
+              f"{stats.dirs_scanned} folders, {stats.errors} unreadable, {stats.links_skipped} links skipped")
+    if len(runs) == 2:
+        a, b = (sorted((i.path, i.apparent_size) for i in runs[k][1]) for k in backends)
+        print("Both listings found the same items." if a == b else
+              "WARNING: the two listings disagree; please report this.")
+    secs, items, _stats, _used = min(runs.values(), key=lambda r: r[0])
+    now = time.time()
+    print(f"Largest {args.top} items:")
+    for i in sorted(items, key=lambda i: -i.size)[: args.top]:
+        age = (now - i.newest_mtime) / 86400 if i.newest_mtime else 0
+        print(f"  {i.size / mib:9.1f} MiB  {age:6.0f} days  {i.path}")
 
 
 def main():
@@ -254,6 +280,8 @@ def main():
                     help="leave out the link traps (for a fair speed comparison)")
     ap.add_argument("--keep", action="store_true", help="keep the fixture folder")
     ap.add_argument("--json", action="store_true", help="print the fixture report as JSON")
+    ap.add_argument("--listing", choices=["both", "scandir", "win32"], default="both",
+                    help="real mode: which folder-listing method(s) to time (default both)")
     ap.add_argument("--top", type=int, default=15, help="largest items to list in real mode")
     args = ap.parse_args()
     real_mode(args) if args.real else fixture_mode(args)

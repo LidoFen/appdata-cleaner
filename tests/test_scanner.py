@@ -59,7 +59,8 @@ def test_finds_deep_cache_and_loose_files(tmp_path):
     found, _ = scan(tmp_path)
     assert set(found) == {"Google/Chrome/User Data/Default/Cache", "App/debug.log"}
     cache = found["Google/Chrome/User Data/Default/Cache"]
-    assert (cache.size, cache.files, cache.kind) == (800, 2, "dir")
+    assert (cache.apparent_size, cache.files, cache.kind) == (800, 2, "dir")
+    assert cache.size >= 800  # on disk: rounded up to whole blocks
     assert found["App/debug.log"].kind == "file"
 
 
@@ -68,7 +69,7 @@ def test_junk_folder_reported_once_not_its_children(tmp_path):
     write(tmp_path, "App/Cache/b.tmp", 10)
     found, _ = scan(tmp_path)
     assert list(found) == ["App/Cache"]
-    assert found["App/Cache"].size == 20
+    assert found["App/Cache"].apparent_size == 20
 
 
 def test_depth_limit(tmp_path):
@@ -137,3 +138,47 @@ def test_stop_ends_scan(tmp_path):
 
     s.scan(on_item)
     assert len(items) < 50
+
+
+def test_disk_size_counts_blocks_not_bytes(tmp_path):
+    write(tmp_path, "App/Cache/tiny", 1)
+    found, _ = scan(tmp_path)
+    item = found["App/Cache"]
+    assert item.apparent_size == 1
+    assert item.size == os.lstat(tmp_path / "App/Cache/tiny").st_blocks * 512
+
+
+def test_sparse_file_counts_real_space(tmp_path):
+    p = tmp_path / "App/Cache/sparse.bin"
+    p.parent.mkdir(parents=True)
+    with open(p, "wb") as fh:
+        fh.seek(50 * 1024 * 1024)
+        fh.write(b"x")
+    found, _ = scan(tmp_path)
+    item = found["App/Cache"]
+    assert item.apparent_size > 50 * 1024 * 1024
+    assert item.size < 1024 * 1024
+
+
+@pytest.mark.skipif(not hasattr(os, "link"), reason="no hard links")
+def test_hard_links_counted_once(tmp_path):
+    a = write(tmp_path, "A/Cache/f", 8192)
+    (tmp_path / "B/Cache").mkdir(parents=True)
+    os.link(a, tmp_path / "B/Cache/f")
+    os.link(a, tmp_path / "A/Cache/g")
+    found, _ = scan(tmp_path)
+    disk = os.lstat(a).st_blocks * 512
+    assert found["A/Cache"].size + found["B/Cache"].size == disk
+    assert found["A/Cache"].apparent_size + found["B/Cache"].apparent_size == 3 * 8192
+
+
+def test_newest_mtime(tmp_path):
+    old = write(tmp_path, "App/Cache/old", 10)
+    new = write(tmp_path, "App/Cache/sub/new", 10)
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+    os.utime(new, (1_700_000_000, 1_700_000_000))
+    loose = write(tmp_path, "App/x.log", 10)
+    os.utime(loose, (1_650_000_000, 1_650_000_000))
+    found, _ = scan(tmp_path)
+    assert found["App/Cache"].newest_mtime == 1_700_000_000
+    assert found["App/x.log"].newest_mtime == 1_650_000_000

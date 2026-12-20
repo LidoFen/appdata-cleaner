@@ -1,4 +1,4 @@
-"""Smoke test of the window: scan a fake AppData, select all, delete."""
+"""Smoke tests of the window: scan a fake AppData, filter, tick, delete."""
 
 import os
 import sys
@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 
 import appdata_cleaner  # noqa: E402
+from appdata_cleaner import QMessageBox  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -25,37 +26,97 @@ def wait_for(app, worker, timeout=10):
         app.processEvents()
 
 
-def test_scan_select_delete(app, tmp_path, monkeypatch):
+@pytest.fixture
+def fake_appdata(tmp_path, monkeypatch):
     root = tmp_path / "Local"
     for rel in ("App/Cache/a", "App/Cache/b", "Other/logs/x.log", "App/debug.log", "App/keep.json"):
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"\0" * 1000)
     monkeypatch.setattr(appdata_cleaner, "default_bases", lambda: [str(root)])
-    monkeypatch.setattr(appdata_cleaner.QMessageBox, "question",
-                        lambda *a, **k: appdata_cleaner.QMessageBox.Yes)
-    monkeypatch.setattr(appdata_cleaner.QMessageBox, "information", lambda *a, **k: None)
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.Yes)
+    monkeypatch.setattr(appdata_cleaner.QSettings, "value", lambda self, key, default=None: default)
+    return root
 
+
+def scanned_window(app, root):
     win = appdata_cleaner.MainWindow()
     win.start_scan()
+    assert win.scan_btn.text() == "Stop"
     wait_for(app, win.scan_worker)
-    model = win.source_model
-    paths = {model.item(r, 1).data(appdata_cleaner.Qt.UserRole) for r in range(model.rowCount())}
-    assert paths == {str(root / "App/Cache"), str(root / "Other/logs"), str(root / "App/debug.log")}
-    assert "Scan completed" in win.status_label.text()
+    return win
 
+
+def test_scan_lists_everything_with_sizes(app, fake_appdata):
+    root = fake_appdata
+    win = scanned_window(app, root)
+    rows = {r.path: r for r in win.model.rows}
+    assert set(rows) == {str(root / "App/Cache"), str(root / "Other/logs"), str(root / "App/debug.log")}
+    cache = rows[str(root / "App/Cache")]
+    assert cache.size >= 2000 and cache.files == 2 and cache.mtime > 0  # bytes on disk
+    assert rows[str(root / "App/Cache")].location == "Local  ›  App"
+    assert "Scan completed" in win.status_label.text()
+    assert win.scan_btn.text() == "Scan"
+    assert win.found_card.value.text() == appdata_cleaner.human(win.model.total_bytes)
+    assert win.model.total_bytes == sum(r.size for r in win.model.rows)
+    assert win.stack.currentIndex() == 1
+    # biggest first
+    first = win.proxy.index(0, 0)
+    assert win.proxy.data(first, appdata_cleaner.PATH_ROLE) == str(root / "App/Cache")
+
+
+def test_filter_and_kind(app, fake_appdata):
+    win = scanned_window(app, fake_appdata)
+    win.filter_edit.setText("logs")
+    assert win.proxy.rowCount() == 1
+    win.filter_edit.clear()
+    win.kind_group.button(2).click()  # Files
+    assert win.proxy.rowCount() == 1
+    win.select_all()  # ticks only what is shown
+    assert win.model.checked_count == 1
+    win.kind_group.button(0).click()
+    assert win.proxy.rowCount() == 3
+
+
+def test_select_and_delete_permanently(app, fake_appdata):
+    root = fake_appdata
+    win = scanned_window(app, root)
+    assert not win.delete_btn.isEnabled()
     win.select_all()
     assert win.delete_btn.isEnabled()
-    total = sum(win.source_model.item(r, 2).data(appdata_cleaner.Qt.UserRole)
-                for r in range(win.source_model.rowCount()))
-    assert total >= 4000  # bytes on disk, at least the 4 x 1000 bytes written
-    human = appdata_cleaner.naturalsize(total, binary=True)
-    assert f"{human} / {human}" in win.size_info_label.text()
+    assert win.model.checked_bytes == win.model.total_bytes
+    assert win.selected_card.value.text() == appdata_cleaner.human(win.model.total_bytes)
+    win.permanent_box.setChecked(True)
+    assert win.delete_btn.text() == "Delete permanently"
 
+    freed = appdata_cleaner.human(win.model.total_bytes)
     win.start_delete()
     wait_for(app, win.delete_worker)
     assert not (root / "App/Cache").exists()
     assert not (root / "App/debug.log").exists()
     assert (root / "App/keep.json").exists()
-    wait_for(app, win.scan_worker)  # automatic re-scan after delete
-    assert win.source_model.rowCount() == 0
+    assert win.model.rowCount() == 0
+    assert f"Freed {freed} from 3 items" in win.status_label.text()
+
+
+def test_recycle_bin_failure_keeps_rows(app, fake_appdata, monkeypatch):
+    root = fake_appdata
+    recycled = []
+
+    def fake_recycle(path):
+        if path.endswith("debug.log"):
+            raise OSError("in use")
+        recycled.append(path)
+        appdata_cleaner.delete_permanently(path)
+
+    monkeypatch.setattr(appdata_cleaner, "move_to_recycle_bin", fake_recycle)
+    shown = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: shown.append(self.text()) or QMessageBox.Yes)
+    win = scanned_window(app, root)
+    win.select_all()
+    win.start_delete()
+    wait_for(app, win.delete_worker)
+    assert len(recycled) == 2
+    assert [r.path for r in win.model.rows] == [str(root / "App/debug.log")]
+    assert win.model.checked_count == 1
+    assert any("could not be fully deleted" in t for t in shown)

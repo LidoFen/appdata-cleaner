@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -6,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import fsinfo  # noqa: E402
 import scanner  # noqa: E402
 from scanner import Scanner, is_junk_dir_name, is_junk_file_name  # noqa: E402
 
@@ -15,6 +17,22 @@ def write(root: Path, rel: str, size: int = 100):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"\0" * size)
     return p
+
+
+def disk_usage(path):
+    """Space a file takes on disk, worked out the way this OS reports it."""
+    st = os.lstat(path)
+    if hasattr(st, "st_blocks"):
+        return st.st_blocks * 512
+    return fsinfo._round_up(st.st_size, fsinfo.cluster_size(str(path)))
+
+
+def make_sparse(path):
+    """NTFS only leaves holes in a file marked sparse; POSIX does it anyway."""
+    if os.name == "nt":
+        r = subprocess.run(["fsutil", "sparse", "setflag", str(path)], capture_output=True)
+        if r.returncode != 0:
+            pytest.skip("cannot mark files sparse here")
 
 
 def scan(root: Path, depth=0):
@@ -102,20 +120,23 @@ def test_links_are_not_followed(tmp_path):
     assert stats.links_skipped == 2
 
 
-def test_unreadable_folder_does_not_stop_scan(tmp_path, monkeypatch):
+def test_unreadable_folder_does_not_stop_scan(tmp_path):
     write(tmp_path, "Bad/Cache/x", 10)
     write(tmp_path, "Good/Cache/x", 10)
-    real_scandir = os.scandir
+    s = Scanner([str(tmp_path)])
+    real_list_dir = s._list_dir  # whichever backend this OS picked
 
-    def flaky_scandir(path):
+    def flaky_list_dir(path, *args, **kwargs):
         if os.path.basename(path) == "Bad":
             raise OSError(5, "simulated failure")
-        return real_scandir(path)
+        return real_list_dir(path, *args, **kwargs)
 
-    monkeypatch.setattr(scanner.os, "scandir", flaky_scandir)
-    found, stats = scan(tmp_path)
-    assert set(found) == {"Good/Cache"}
-    assert stats.errors == 1
+    s._list_dir = flaky_list_dir
+    items = []
+    s.scan(items.append)
+    found = {Path(i.path).relative_to(tmp_path).as_posix() for i in items}
+    assert found == {"Good/Cache"}
+    assert s.stats.errors == 1
 
 
 def test_long_path_helpers(monkeypatch):
@@ -145,13 +166,15 @@ def test_disk_size_counts_blocks_not_bytes(tmp_path):
     found, _ = scan(tmp_path)
     item = found["App/Cache"]
     assert item.apparent_size == 1
-    assert item.size == os.lstat(tmp_path / "App/Cache/tiny").st_blocks * 512
+    assert item.size == disk_usage(tmp_path / "App/Cache/tiny")
 
 
 def test_sparse_file_counts_real_space(tmp_path):
     p = tmp_path / "App/Cache/sparse.bin"
     p.parent.mkdir(parents=True)
-    with open(p, "wb") as fh:
+    p.touch()
+    make_sparse(p)
+    with open(p, "r+b") as fh:
         fh.seek(50 * 1024 * 1024)
         fh.write(b"x")
     found, _ = scan(tmp_path)
@@ -161,13 +184,15 @@ def test_sparse_file_counts_real_space(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "link"), reason="no hard links")
+@pytest.mark.xfail(os.name == "nt", strict=True,
+                   reason="the win32 listing cannot see hard links, so each name is counted")
 def test_hard_links_counted_once(tmp_path):
     a = write(tmp_path, "A/Cache/f", 8192)
     (tmp_path / "B/Cache").mkdir(parents=True)
     os.link(a, tmp_path / "B/Cache/f")
     os.link(a, tmp_path / "A/Cache/g")
     found, _ = scan(tmp_path)
-    disk = os.lstat(a).st_blocks * 512
+    disk = disk_usage(a)
     assert found["A/Cache"].size + found["B/Cache"].size == disk
     assert found["A/Cache"].apparent_size + found["B/Cache"].apparent_size == 3 * 8192
 

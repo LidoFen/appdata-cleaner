@@ -1,5 +1,7 @@
 # AppData Cleaner
 
+[![CI](https://github.com/LidoFen/appdata-cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/LidoFen/appdata-cleaner/actions/workflows/ci.yml)
+
 A Windows tool that finds the cache, temp, log and crash-dump junk that apps leave in your AppData folders, shows how much space each item really takes, and lets you clean it up.
 
 ![Screenshot](.docs/screenshot.jpg)
@@ -90,3 +92,5 @@ venv\Scripts\python tools/make_icon.py               # regenerate icon.ico and i
 | `theme.py` | Light/dark Windows 11 style and accent colour |
 | `tests/` | Unit tests and a window smoke test |
 | `tools/` | Scan benchmark and icon generator |
+
+GitHub Actions runs the tests (`.github/workflows/ci.yml`) on Windows and Linux for every pull request and every push to `master`. A pull request can only be trusted once its checks are green.

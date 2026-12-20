@@ -131,4 +131,11 @@ def test_app_icon_loads(app):
 
 def test_set_window_app_id_is_safe_off_windows(app):
     w = QtWidgets.QWidget()
-    assert appdata_cleaner.set_window_app_id(w) is (False if sys.platform != "win32" else True)
+    result = appdata_cleaner.set_window_app_id(w)
+    if sys.platform != "win32":
+        assert result is False
+    elif QtWidgets.QApplication.platformName() == "offscreen":
+        # no real window handle without a screen: it must fail quietly
+        assert result in (True, False)
+    else:
+        assert result is True

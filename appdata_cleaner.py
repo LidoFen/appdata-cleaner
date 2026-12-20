@@ -5,8 +5,7 @@ import os
 import sys
 import shutil
 import ctypes
-from pathlib import Path
-from threading import Event
+import time
 from humanize import naturalsize  # pip install humanize
 
 from PySide6.QtCore import Qt, QThread, Signal, QModelIndex, QSortFilterProxyModel
@@ -26,71 +25,49 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# --- Settings -------------------------------------------------------------
-KEYWORDS = {"cache", "temp", "crash", "report", "dump", "crashes", "pending"}
+from scanner import Scanner, default_bases, to_long_path
 
 # -------------------------------------------------------------------------
 class ScanWorker(QThread):
     progress = Signal(int)
     current_path = Signal(str)
-    folder_found = Signal(str, str, str)  # path, size_human, size_bytes_str
+    items_found = Signal(list)  # batch of (path, size_human, size_bytes, kind)
     finished = Signal(int)  # total count
+
+    BATCH_SECONDS = 0.15
 
     def __init__(self, base_paths, max_depth):
         super().__init__()
-        self.base_paths = base_paths
-        self.max_depth = max_depth
-        self._stop_event = Event()
+        self.scanner = Scanner(base_paths, max_depth)
+        self.stats = self.scanner.stats
+        self._batch = []
+        self._last_flush = 0.0
 
     def stop(self):
-        self._stop_event.set()
+        self.scanner.stop()
 
     def run(self):
-        self.results_count = 0
-        for base in self.base_paths:
-            if self._stop_event.is_set():
-                break
-            self._scan_path(Path(base), 0)
-        self.finished.emit(self.results_count)
+        self._batch = []
+        self._last_flush = time.perf_counter()
+        self.scanner.scan(self._on_item, self._on_progress)
+        self._flush()
+        self.finished.emit(self.stats.items)
 
-    def _scan_path(self, path: Path, depth: int):
-        if (self.max_depth > 0 and depth > self.max_depth) or self._stop_event.is_set():
-            return
-        try:
-            self.current_path.emit(str(path))
-            for entry in path.iterdir():
-                if not entry.is_dir():
-                    continue
-                name = entry.name.lower()
-                if any(kw in name for kw in KEYWORDS):
-                    size = self._dir_size(entry)
-                    # Skip folders with zero size
-                    if size == 0:
-                        continue
-                    self.results_count += 1
-                    size_human = naturalsize(size, binary=True)
-                    self.folder_found.emit(str(entry), size_human, str(size))
-                    self.progress.emit(self.results_count)
-                    # Do not descend further inside this folder
-                    continue
-                # Recurse deeper
-                self._scan_path(entry, depth + 1)
-        except PermissionError:
-            pass
+    def _on_item(self, item):
+        self._batch.append((item.path, naturalsize(item.size, binary=True), item.size, item.kind))
+        if time.perf_counter() - self._last_flush >= self.BATCH_SECONDS:
+            self._flush()
 
-    def _dir_size(self, directory: Path) -> int:
-        total = 0
-        try:
-            for root, _, files in os.walk(directory, topdown=True):
-                for f in files:
-                    try:
-                        fp = Path(root) / f
-                        total += fp.stat().st_size
-                    except (OSError, PermissionError):
-                        pass
-        except (OSError, PermissionError):
-            pass
-        return total
+    def _on_progress(self, path, stats):
+        self.current_path.emit(path)
+        self._flush()
+
+    def _flush(self):
+        self._last_flush = time.perf_counter()
+        if self._batch:
+            batch, self._batch = self._batch, []
+            self.items_found.emit(batch)
+            self.progress.emit(self.stats.items)
 
 
 class SortFilterProxyModel(QSortFilterProxyModel):
@@ -115,9 +92,13 @@ class DeleteWorker(QThread):
 
     def run(self):
         for idx, p in enumerate(self.paths, 1):
+            target = to_long_path(p)
             try:
-                shutil.rmtree(p, ignore_errors=True)
-            except Exception:
+                if os.path.isdir(target) and not os.path.islink(target):
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    os.remove(target)
+            except OSError:
                 pass
             self.progress.emit(idx)
         self.finished.emit()
@@ -138,11 +119,11 @@ class MainWindow(QMainWindow):
         self.delete_btn.setEnabled(False)
 
         # Depth slider
-        self.depth_label = QLabel("Depth: 3")
+        self.depth_label = QLabel("Depth: ∞")
         self.depth_slider = QSlider(Qt.Horizontal)
         self.depth_slider.setMinimum(0)
         self.depth_slider.setMaximum(10)
-        self.depth_slider.setValue(3)
+        self.depth_slider.setValue(0)  # 0 = unlimited
         self.depth_slider.setFixedWidth(100)
         self.depth_slider.valueChanged.connect(self.update_depth_label)
 
@@ -207,6 +188,8 @@ class MainWindow(QMainWindow):
 
         self.scan_worker = None
         self.delete_worker = None
+        self._bulk_update = False  # skip per-row total updates during bulk changes
+        self._total_found = 0
 
         # No initial scan - user will click button when ready
 
@@ -229,50 +212,73 @@ class MainWindow(QMainWindow):
         self.select_all_btn.setEnabled(False)  # Disable selection buttons during scan
         self.deselect_all_btn.setEnabled(False)
 
-        bases = [
-            os.environ.get("APPDATA"),
-            os.environ.get("LOCALAPPDATA"),
-            os.environ.get("LOCALAPPDATA").replace("Local", "LocalLow") if os.environ.get("LOCALAPPDATA") else None,
-        ]
-        bases = [b for b in bases if b and os.path.exists(b)]
+        bases = default_bases()
         max_depth = self.depth_slider.value()
+        self._total_found = 0
+        self.table.setSortingEnabled(False)  # re-sorting on every insert is slow
         self.scan_worker = ScanWorker(bases, max_depth)
-        self.scan_worker.progress.connect(lambda n: self.status_label.setText(f"Found {n} folders"))
-        self.scan_worker.current_path.connect(lambda path: self.status_label.setText(f"Scanning: {path}"))
-        self.scan_worker.folder_found.connect(self.add_folder_to_table)
+        self.scan_worker.progress.connect(lambda n: self.status_label.setText(f"Found {n} items"))
+        self.scan_worker.current_path.connect(self._show_current_path)
+        self.scan_worker.items_found.connect(self.add_items_to_table)
         self.scan_worker.finished.connect(self.scan_finished)
         self.scan_worker.start()
 
-    def add_folder_to_table(self, path, size_human, size_bytes_str):
-        checkbox_item = QStandardItem()
-        checkbox_item.setCheckable(True)
-        checkbox_item.setEditable(False)
-        path_item = QStandardItem(path)
-        size_item = QStandardItem(size_human)
-        # Store the raw size in bytes as user data for calculations
-        size_item.setData(int(size_bytes_str), Qt.UserRole)
-        self.source_model.appendRow([checkbox_item, path_item, size_item])
-        self.update_totals()
+    def _show_current_path(self, path):
+        n = self.source_model.rowCount()
+        self.status_label.setText(f"Found {n} items · Scanning: {path}")
+
+    def add_items_to_table(self, batch):
+        for path, size_human, size_bytes, kind in batch:
+            checkbox_item = QStandardItem()
+            checkbox_item.setCheckable(True)
+            checkbox_item.setEditable(False)
+            path_item = QStandardItem(path if kind == "dir" else f"{path}  (file)")
+            path_item.setData(path, Qt.UserRole)
+            path_item.setEditable(False)
+            size_item = QStandardItem(size_human)
+            size_item.setEditable(False)
+            # Store the raw size in bytes as user data for calculations
+            size_item.setData(int(size_bytes), Qt.UserRole)
+            self.source_model.appendRow([checkbox_item, path_item, size_item])
+            self._total_found += int(size_bytes)
+        self.size_info_label.setText(f"[found {naturalsize(self._total_found, binary=True)}]")
 
     def scan_finished(self, total_count):
-        self.status_label.setText(f"Scan completed. Found {total_count} folders")
+        self.table.setSortingEnabled(True)
         self.scan_btn.setEnabled(True)  # Re-enable scan button
         self.select_all_btn.setEnabled(True)  # Re-enable selection buttons
         self.deselect_all_btn.setEnabled(True)
         # Sort by size in descending order after scan completion
         self.table.sortByColumn(2, Qt.DescendingOrder)
         self.update_totals()  # Final update to enable delete button if something selected
+        stats = self.scan_worker.stats
+        msg = f"Scan completed in {stats.seconds:.1f} s. Found {total_count} items"
+        if stats.errors:
+            msg += f" ({stats.errors} could not be read)"
+        self.status_label.setText(msg)
 
     # ---------- Selection -------------------------------------------------
     def select_all(self):
-        for row in range(self.source_model.rowCount()):
-            self.source_model.item(row, 0).setCheckState(Qt.Checked)
+        self._bulk_update = True
+        try:
+            for row in range(self.source_model.rowCount()):
+                self.source_model.item(row, 0).setCheckState(Qt.Checked)
+        finally:
+            self._bulk_update = False
+        self.update_totals()
 
     def deselect_all(self):
-        for row in range(self.source_model.rowCount()):
-            self.source_model.item(row, 0).setCheckState(Qt.Unchecked)
+        self._bulk_update = True
+        try:
+            for row in range(self.source_model.rowCount()):
+                self.source_model.item(row, 0).setCheckState(Qt.Unchecked)
+        finally:
+            self._bulk_update = False
+        self.update_totals()
 
     def update_totals(self, *_):
+        if self._bulk_update:
+            return
         total_found = 0
         total_selected = 0
         selected_count = 0
@@ -296,7 +302,7 @@ class MainWindow(QMainWindow):
         # Update status
         row_count = self.source_model.rowCount()
         if row_count > 0:
-            self.status_label.setText(f"Found {row_count} folders")
+            self.status_label.setText(f"Found {row_count} items")
             self.size_info_label.setText(f"[{selected_h} / {found_h}]")
         else:
             self.status_label.setText("Ready")
@@ -332,7 +338,7 @@ class MainWindow(QMainWindow):
         paths_to_delete = []
         for row in range(self.source_model.rowCount()):
             if self.source_model.item(row, 0).checkState() == Qt.Checked:
-                paths_to_delete.append(self.source_model.item(row, 1).text())
+                paths_to_delete.append(self.source_model.item(row, 1).data(Qt.UserRole))
 
         if not paths_to_delete:
             return
@@ -340,7 +346,7 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Confirm Deletion",
-            f"This will permanently delete {len(paths_to_delete)} folders. Continue?",
+            f"This will permanently delete {len(paths_to_delete)} items. Continue?",
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
@@ -357,7 +363,7 @@ class MainWindow(QMainWindow):
         self.delete_worker.start()
 
     def deletion_finished(self):
-        QMessageBox.information(self, "Done", "Selected folders have been deleted.")
+        QMessageBox.information(self, "Done", "Selected items have been deleted.")
         # Auto re-scan
         self.start_scan()
 

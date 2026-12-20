@@ -137,3 +137,12 @@ def test_stop_ends_scan(tmp_path):
 
     s.scan(on_item)
     assert len(items) < 50
+
+
+def test_store_python_packages_are_not_junk(tmp_path):
+    write(tmp_path, "Packages/PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0/LocalCache/local-packages/x.py")
+    write(tmp_path, "Packages/SomeOtherApp_123/LocalCache/blob")
+    found, _ = scan(tmp_path)
+    assert set(found) == {"Packages/SomeOtherApp_123/LocalCache"}
+    assert scanner.is_protected(
+        "C:\\Users\\me\\AppData\\Local\\Packages\\PythonSoftwareFoundation.Python.3.12_x\\LocalCache")

@@ -20,6 +20,7 @@ How it walks:
     size, so most files cost no extra system call.
 """
 
+import fnmatch
 import os
 import queue
 import re
@@ -44,6 +45,13 @@ JUNK_WORDS = {
 # INetCache, ShaderCache, DawnCache...).
 JUNK_SUFFIXES = ("cache",)
 
+# Folders that look like junk by name but hold real data. Matched against the
+# end of the path, case-insensitively, with "*" standing for one folder name.
+# Store Python keeps its pip-installed packages in LocalCache.
+NOT_JUNK_PATHS = [
+    ("packages", "pythonsoftwarefoundation.python.*", "localcache"),
+]
+
 JUNK_FILE_EXTENSIONS = {".log", ".dmp", ".mdmp", ".hdmp", ".tmp", ".temp"}
 
 _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
@@ -59,6 +67,17 @@ def is_junk_dir_name(name: str) -> bool:
     if lower.endswith(JUNK_SUFFIXES):
         return True
     return any(w in JUNK_WORDS for w in name_words(name))
+
+
+def is_protected(path: str) -> bool:
+    parts = [p.lower() for p in re.split(r"[\\/]+", path.rstrip("\\/"))]
+    for pattern in NOT_JUNK_PATHS:
+        tail = parts[-len(pattern):]
+        if len(tail) == len(pattern) and all(
+            fnmatch.fnmatchcase(part, pat) for part, pat in zip(tail, pattern)
+        ):
+            return True
+    return False
 
 
 def is_junk_file_name(name: str) -> bool:
@@ -208,7 +227,7 @@ class Scanner:
                         self.stats.add(links_skipped=1)
                         continue
                     if entry.is_dir(follow_symlinks=False):
-                        if is_junk_dir_name(entry.name):
+                        if is_junk_dir_name(entry.name) and not is_protected(entry.path):
                             size, files = self.dir_size(entry.path)
                             if size > 0:
                                 out.put(Item(to_display_path(entry.path), size, "dir", files))

@@ -27,11 +27,15 @@ Download the latest release from: https://github.com/Hermesiss/appdata-cleaner/r
 
 ⚠️ **Warning**: This tool permanently deletes folders. Use with caution.
 
+## Running from source
+
+Right-click `run.bat` → **Run as administrator**. The first run creates a `venv\` folder inside the project and installs the dependencies there, so nothing is installed into your system Python. Delete `venv\` to remove them.
+
 ## Development
 
 ```
-pip install -r requirements.txt pytest
-python -m pytest tests                  # unit tests + window smoke test
-python tools/scan_benchmark.py          # speed and coverage on a fake AppData
-python tools/scan_benchmark.py --real   # timing on this PC's AppData (read only)
+venv\Scripts\python -m pip install pytest
+venv\Scripts\python -m pytest tests                  # unit tests + window smoke test
+venv\Scripts\python tools/scan_benchmark.py          # speed and coverage on a fake AppData
+venv\Scripts\python tools/scan_benchmark.py --real   # timing on this PC's AppData (read only)
 ```

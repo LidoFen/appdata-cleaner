@@ -127,3 +127,8 @@ def test_app_icon_loads(app):
     assert not icon.isNull()
     sizes = {s.width() for s in icon.availableSizes()}
     assert 16 in sizes and 256 in sizes  # ico frames for title bar and taskbar
+
+
+def test_set_window_app_id_is_safe_off_windows(app):
+    w = QtWidgets.QWidget()
+    assert appdata_cleaner.set_window_app_id(w) is (False if sys.platform != "win32" else True)

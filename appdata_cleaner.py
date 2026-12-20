@@ -24,7 +24,7 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -897,8 +897,26 @@ def is_admin():
         return False
 
 
-def show_admin_error():
+def app_icon() -> QIcon:
+    """icon.ico next to this file, or inside the PyInstaller bundle."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    icon = QIcon()
+    for name in ("icon.ico", "icon.png"):
+        path = os.path.join(base, name)
+        if os.path.exists(path):
+            icon.addFile(path)
+    return icon
+
+
+def make_app() -> QApplication:
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("AppData Cleaner")
+    app.setWindowIcon(app_icon())  # title bar, taskbar and every dialog
+    return app
+
+
+def show_admin_error():
+    app = make_app()
     theme.apply(app)
     msg = QMessageBox()
     msg.setWindowTitle("Administrator Required")
@@ -917,7 +935,7 @@ def main():
             pass
     admin_status = is_admin()
     if "--debug" in sys.argv:
-        app = QApplication.instance() or QApplication(sys.argv)
+        app = make_app()
         QMessageBox.information(None, "Debug Info",
                                 f"Platform: {sys.platform}\n"
                                 f"Admin Status: {admin_status}\n"
@@ -926,8 +944,7 @@ def main():
         show_admin_error()
         sys.exit(1)
 
-    app = QApplication.instance() or QApplication(sys.argv)
-    app.setApplicationName("AppData Cleaner")
+    app = make_app()
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

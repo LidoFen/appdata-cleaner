@@ -27,16 +27,28 @@ if %errorLevel% == 0 (
   exit /b 1
 )
 
+REM Keep everything inside this folder: dependencies go into venv\
+REM (the same folder setup.bat and build.bat use). Delete venv\ to remove them.
+if not exist "venv\Scripts\python.exe" (
+  echo Creating virtual environment in %~dp0venv ...
+  python -m venv venv
+  if errorlevel 1 (
+    echo Could not create the virtual environment.
+    pause
+    exit /b 1
+  )
+)
+
 REM Install requirements if needed
 if exist requirements.txt (
-  echo Installing/updating requirements...
-  python -m pip install -r requirements.txt
+  echo Installing/updating requirements into venv...
+  "venv\Scripts\python.exe" -m pip install -r requirements.txt
   echo.
 )
 
 REM Run the application
 echo Starting AppData Cleaner...
-python appdata_cleaner.py
+"venv\Scripts\python.exe" appdata_cleaner.py
 
 echo.
 echo Application closed.

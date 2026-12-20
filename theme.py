@@ -10,8 +10,8 @@ import sys
 import tempfile
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QApplication, QStyleFactory
 
 
@@ -102,25 +102,55 @@ def _ui_font() -> QFont:
     return f
 
 
-def _icon(name: str, color: str, path_d: str, stroke=1.3) -> str:
-    """Write a tiny SVG glyph and return its path for the style sheet."""
-    folder = os.path.join(tempfile.gettempdir(), "appdata-cleaner-ui")
-    os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, f"{name}-{color.lstrip('#')}.svg")
-    if not os.path.exists(path):
-        with open(path, "w", encoding="utf-8") as f:
-            f.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
-                    f'<path d="{path_d}" fill="none" stroke="{color}" stroke-width="{stroke}" '
-                    'stroke-linecap="round" stroke-linejoin="round"/></svg>')
-    return path.replace(os.sep, "/")
+def _glyph_folder() -> str:
+    """Where the glyph files live: outside Temp, so cleaning Temp (with this
+    app or Windows) never takes the ticks away from a running app."""
+    root = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    for folder in (os.path.join(root, "AppDataCleaner", "ui"),
+                   os.path.join(tempfile.gettempdir(), "appdata-cleaner-ui")):
+        try:
+            os.makedirs(folder, exist_ok=True)
+            return folder
+        except OSError:
+            continue
+    return tempfile.gettempdir()
+
+
+def _icon(name: str, color: str, points, stroke=1.3) -> str:
+    """Draw a tiny line glyph to a PNG and return its path for the style sheet.
+
+    Drawn with QPainter and saved as PNG, which Qt reads without any image
+    plugin, so the glyph shows in the packaged exe too. Points are in a
+    10 x 10 box; the file is drawn at 2x and 3x so it stays sharp on scaled
+    displays (Qt picks the @2x/@3x file by itself).
+    """
+    folder = _glyph_folder()
+    base = os.path.join(folder, f"{name}-v2-{color.lstrip('#')}")
+    for scale, suffix in ((1, ""), (2, "@2x"), (3, "@3x")):
+        path = f"{base}{suffix}.png"
+        if os.path.exists(path):
+            continue
+        image = QImage(10 * scale, 10 * scale, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        p = QPainter(image)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.scale(scale, scale)
+        pen = QPen(QColor(color), stroke)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.drawPolyline([QPointF(x, y) for x, y in points])
+        p.end()
+        image.save(path, "PNG")
+    return f"{base}.png".replace(os.sep, "/")
 
 
 def _arrow_icon(color: str) -> str:
-    return _icon("chevron", color, "M1.5 3.5 L5 7 L8.5 3.5")
+    return _icon("chevron", color, [(1.5, 3.5), (5, 7), (8.5, 3.5)])
 
 
 def _check_icon(color: str) -> str:
-    return _icon("check", color, "M2 5.2 L4.2 7.3 L8 2.8", 1.4)
+    return _icon("check", color, [(2, 5.2), (4.2, 7.3), (8, 2.8)], 1.6)
 
 
 def style_sheet(t: Tokens) -> str:
@@ -172,7 +202,7 @@ QLineEdit, QComboBox {{
     selection-color: {t.on_accent}; }}
 QLineEdit:focus, QComboBox:focus {{ border-bottom: 2px solid {t.accent}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
-QComboBox::down-arrow {{ image: url({arrow}); width: 10px; height: 10px; }}
+QComboBox::down-arrow {{ image: url("{arrow}"); width: 10px; height: 10px; }}
 QComboBox QAbstractItemView {{ background: {t.surface}; border: 1px solid {t.border};
     selection-background-color: {t.selection}; selection-color: {t.text}; outline: none; }}
 
@@ -181,7 +211,7 @@ QCheckBox::indicator, QTableView::indicator {{ width: 16px; height: 16px; border
     border: 1px solid {t.muted}; background: {t.surface_alt}; }}
 QCheckBox::indicator:hover, QTableView::indicator:hover {{ border-color: {t.text}; }}
 QCheckBox::indicator:checked, QTableView::indicator:checked {{
-    background: {t.accent}; border-color: {t.accent}; image: url({check}); }}
+    background: {t.accent}; border-color: {t.accent}; image: url("{check}"); }}
 
 QTableView {{ background: {t.surface}; border: none; border-radius: 8px;
     selection-background-color: {t.selection}; selection-color: {t.text};

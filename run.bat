@@ -46,10 +46,13 @@ if exist requirements.txt (
   echo.
 )
 
-REM Run the application
+REM Run the application with pythonw.exe: no console window, so the taskbar
+REM shows only the app with its own icon (python.exe adds a Python console
+REM button). This window closes once the app has started.
 echo Starting AppData Cleaner...
-"venv\Scripts\python.exe" appdata_cleaner.py
-
-echo.
-echo Application closed.
-pause
+if exist "venv\Scripts\pythonw.exe" (
+  start "" "venv\Scripts\pythonw.exe" appdata_cleaner.py
+) else (
+  "venv\Scripts\python.exe" appdata_cleaner.py
+  pause
+)

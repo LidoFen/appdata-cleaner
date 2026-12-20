@@ -13,8 +13,9 @@ Two modes:
 
       python tools/scan_benchmark.py --real
 
-Use --depth N to set the scan depth (default 3, the app's default; 0 means
-unlimited) and --keep to keep the fixture folder for inspection.
+Use --depth N to set the scan depth (default 0, unlimited, as in the app),
+--noise N for the number of bulk files, --no-links to leave out link traps,
+and --keep to keep the fixture folder for inspection.
 """
 
 import argparse
@@ -95,7 +96,7 @@ def build_noise(root: Path, count: int, expected: dict) -> None:
             expected[rel] = 1024
 
 
-def build_fixture(root: Path, noise: int = 0) -> dict:
+def build_fixture(root: Path, noise: int = 0, no_links: bool = False) -> dict:
     expected = {}
     build_noise(root, noise, expected)
     for rel, size, junk in FIXTURE_FILES:
@@ -106,7 +107,7 @@ def build_fixture(root: Path, noise: int = 0) -> dict:
         if junk:
             expected[rel] = size
     links_made = 0
-    for link, target in FIXTURE_LINKS:
+    for link, target in ([] if no_links else FIXTURE_LINKS):
         try:
             os.symlink(root / target, root / link, target_is_directory=True)
             links_made += 1
@@ -119,9 +120,14 @@ def run_scan(bases, depth):
     worker = appdata_cleaner.ScanWorker(bases, depth)
     found = []
     stats = {"current_path_signals": 0, "progress_signals": 0, "finished": False}
-    worker.folder_found.connect(
-        lambda path, _h, size: found.append((path, int(size))), Qt.DirectConnection
-    )
+    if hasattr(worker, "items_found"):  # batched API
+        worker.items_found.connect(
+            lambda batch: found.extend((p, int(sz)) for p, _h, sz, _k in batch), Qt.DirectConnection
+        )
+    else:  # original one-signal-per-folder API
+        worker.folder_found.connect(
+            lambda path, _h, size: found.append((path, int(size))), Qt.DirectConnection
+        )
     worker.current_path.connect(
         lambda _p: stats.__setitem__("current_path_signals", stats["current_path_signals"] + 1),
         Qt.DirectConnection,
@@ -154,7 +160,7 @@ def covered(rel_file: str, found_paths) -> bool:
 def fixture_mode(args):
     tmp = Path(tempfile.mkdtemp(prefix="appdata_fixture_"))
     try:
-        info = build_fixture(tmp, args.noise)
+        info = build_fixture(tmp, args.noise, args.no_links)
         expected = info["expected"]
         bases = [str(tmp / b) for b in ("Roaming", "Local", "LocalLow")]
         found, stats, elapsed, error = run_scan(bases, args.depth)
@@ -225,9 +231,8 @@ def format_report(r) -> str:
 
 
 def real_mode(args):
-    local = os.environ.get("LOCALAPPDATA")
-    bases = [os.environ.get("APPDATA"), local, local.replace("Local", "LocalLow") if local else None]
-    bases = [b for b in bases if b and os.path.exists(b)]
+    from scanner import default_bases
+    bases = default_bases()
     if not bases:
         sys.exit("No AppData folders found (this mode is for Windows).")
     found, stats, elapsed, error = run_scan(bases, args.depth)
@@ -242,9 +247,11 @@ def real_mode(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--real", action="store_true", help="scan this PC's AppData (read only)")
-    ap.add_argument("--depth", type=int, default=3, help="scan depth, 0 = unlimited (default 3)")
+    ap.add_argument("--depth", type=int, default=0, help="scan depth, 0 = unlimited (default, as in the app)")
     ap.add_argument("--noise", type=int, default=20000,
                     help="extra files for timing (default 20000, 0 for the bare fixture)")
+    ap.add_argument("--no-links", action="store_true",
+                    help="leave out the link traps (for a fair speed comparison)")
     ap.add_argument("--keep", action="store_true", help="keep the fixture folder")
     ap.add_argument("--json", action="store_true", help="print the fixture report as JSON")
     ap.add_argument("--top", type=int, default=15, help="largest items to list in real mode")

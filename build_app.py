@@ -72,6 +72,9 @@ def build_executable():
     # Add icon if exists
     if os.path.exists("icon.ico"):
         cmd_parts.append("--icon=icon.ico")
+        # bundled too, so the running window can load it (title bar, taskbar)
+        cmd_parts.append('--add-data "icon.ico;."')
+        cmd_parts.append('--add-data "icon.png;."')
     
     # Add version info if exists
     if os.path.exists("version_info.txt"):

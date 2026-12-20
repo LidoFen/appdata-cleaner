@@ -120,3 +120,10 @@ def test_recycle_bin_failure_keeps_rows(app, fake_appdata, monkeypatch):
     assert [r.path for r in win.model.rows] == [str(root / "App/debug.log")]
     assert win.model.checked_count == 1
     assert any("could not be fully deleted" in t for t in shown)
+
+
+def test_app_icon_loads(app):
+    icon = appdata_cleaner.app_icon()
+    assert not icon.isNull()
+    sizes = {s.width() for s in icon.availableSizes()}
+    assert 16 in sizes and 256 in sizes  # ico frames for title bar and taskbar

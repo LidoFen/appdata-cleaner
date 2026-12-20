@@ -20,7 +20,6 @@ How it walks:
     size, so most files cost no extra system call.
 """
 
-import fnmatch
 import os
 import queue
 import re
@@ -45,16 +44,6 @@ JUNK_WORDS = {
 # INetCache, ShaderCache, DawnCache...).
 JUNK_SUFFIXES = ("cache",)
 
-# Folders that look like junk by name but hold real data. They are still
-# reported, with their size, but carry a warning so the user knows deleting
-# them breaks something. Matched against the end of the path,
-# case-insensitively, with "*" standing for one folder name.
-RISKY_PATHS = [
-    (("packages", "pythonsoftwarefoundation.python.*", "localcache"),
-     "Not a real cache: Microsoft Store Python keeps installed pip packages here. "
-     "Deleting it breaks that Python."),
-]
-
 JUNK_FILE_EXTENSIONS = {".log", ".dmp", ".mdmp", ".hdmp", ".tmp", ".temp"}
 
 _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
@@ -70,18 +59,6 @@ def is_junk_dir_name(name: str) -> bool:
     if lower.endswith(JUNK_SUFFIXES):
         return True
     return any(w in JUNK_WORDS for w in name_words(name))
-
-
-def risk_warning(path: str) -> str:
-    """Why deleting this path is risky, or "" if there is no known risk."""
-    parts = [p.lower() for p in re.split(r"[\\/]+", path.rstrip("\\/"))]
-    for pattern, warning in RISKY_PATHS:
-        tail = parts[-len(pattern):]
-        if len(tail) == len(pattern) and all(
-            fnmatch.fnmatchcase(part, pat) for part, pat in zip(tail, pattern)
-        ):
-            return warning
-    return ""
 
 
 def is_junk_file_name(name: str) -> bool:
@@ -120,7 +97,6 @@ class Item:
     size: int
     kind: str  # "dir" or "file"
     files: int = 1
-    warning: str = ""  # set when deleting this would break something
 
 
 @dataclass
@@ -235,8 +211,7 @@ class Scanner:
                         if is_junk_dir_name(entry.name):
                             size, files = self.dir_size(entry.path)
                             if size > 0:
-                                out.put(Item(to_display_path(entry.path), size, "dir", files,
-                                             risk_warning(entry.path)))
+                                out.put(Item(to_display_path(entry.path), size, "dir", files))
                         elif self.max_depth <= 0 or depth + 1 <= self.max_depth:
                             to_descend.append(entry.path)
                     elif is_junk_file_name(entry.name):

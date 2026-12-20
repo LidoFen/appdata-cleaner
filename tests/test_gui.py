@@ -139,3 +139,19 @@ def test_set_window_app_id_is_safe_off_windows(app):
         assert result in (True, False)
     else:
         assert result is True
+
+
+def test_checkbox_tick_is_a_png_outside_temp(app, tmp_path, monkeypatch):
+    import theme
+    from PySide6.QtGui import QImage
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    sheet = theme.style_sheet(theme.make_tokens(app, dark=False))
+    path = theme._check_icon("#ffffff")
+    assert path.startswith(str(tmp_path).replace(os.sep, "/"))
+    assert f'url("{path}")' in sheet
+    for suffix in ("", "@2x", "@3x"):
+        image = QImage(path.replace(".png", f"{suffix}.png"))
+        assert not image.isNull()
+        # the tick has opaque white pixels
+        assert any(image.pixelColor(x, y).alpha() > 200
+                   for x in range(image.width()) for y in range(image.height()))

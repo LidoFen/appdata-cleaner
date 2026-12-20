@@ -9,7 +9,7 @@ import time
 from humanize import naturalsize  # pip install humanize
 
 from PySide6.QtCore import Qt, QThread, Signal, QModelIndex, QSortFilterProxyModel
-from PySide6.QtGui import QAction, QStandardItem, QStandardItemModel
+from PySide6.QtGui import QColor, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import QHeaderView
 from PySide6.QtWidgets import (
     QApplication,
@@ -31,7 +31,7 @@ from scanner import Scanner, default_bases, to_long_path
 class ScanWorker(QThread):
     progress = Signal(int)
     current_path = Signal(str)
-    items_found = Signal(list)  # batch of (path, size_human, size_bytes, kind)
+    items_found = Signal(list)  # batch of (path, size_human, size_bytes, kind, warning)
     finished = Signal(int)  # total count
 
     BATCH_SECONDS = 0.15
@@ -54,7 +54,7 @@ class ScanWorker(QThread):
         self.finished.emit(self.stats.items)
 
     def _on_item(self, item):
-        self._batch.append((item.path, naturalsize(item.size, binary=True), item.size, item.kind))
+        self._batch.append((item.path, naturalsize(item.size, binary=True), item.size, item.kind, item.warning))
         if time.perf_counter() - self._last_flush >= self.BATCH_SECONDS:
             self._flush()
 
@@ -228,12 +228,18 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Found {n} items · Scanning: {path}")
 
     def add_items_to_table(self, batch):
-        for path, size_human, size_bytes, kind in batch:
+        for path, size_human, size_bytes, kind, warning in batch:
             checkbox_item = QStandardItem()
             checkbox_item.setCheckable(True)
             checkbox_item.setEditable(False)
-            path_item = QStandardItem(path if kind == "dir" else f"{path}  (file)")
+            label = path if kind == "dir" else f"{path}  (file)"
+            path_item = QStandardItem(f"⚠ {label}  (do not delete)" if warning else label)
             path_item.setData(path, Qt.UserRole)
+            path_item.setData(warning, Qt.UserRole + 1)
+            if warning:
+                path_item.setToolTip(warning)
+                path_item.setForeground(QColor("#e0a800"))
+                checkbox_item.setToolTip(warning)
             path_item.setEditable(False)
             size_item = QStandardItem(size_human)
             size_item.setEditable(False)
@@ -259,9 +265,12 @@ class MainWindow(QMainWindow):
 
     # ---------- Selection -------------------------------------------------
     def select_all(self):
+        """Tick every item except the ones flagged as risky."""
         self._bulk_update = True
         try:
             for row in range(self.source_model.rowCount()):
+                if self.source_model.item(row, 1).data(Qt.UserRole + 1):
+                    continue
                 self.source_model.item(row, 0).setCheckState(Qt.Checked)
         finally:
             self._bulk_update = False
@@ -336,9 +345,13 @@ class MainWindow(QMainWindow):
     # ---------- Deleting --------------------------------------------------
     def start_delete(self):
         paths_to_delete = []
+        risky = []
         for row in range(self.source_model.rowCount()):
             if self.source_model.item(row, 0).checkState() == Qt.Checked:
-                paths_to_delete.append(self.source_model.item(row, 1).data(Qt.UserRole))
+                path_item = self.source_model.item(row, 1)
+                paths_to_delete.append(path_item.data(Qt.UserRole))
+                if path_item.data(Qt.UserRole + 1):
+                    risky.append(f"• {path_item.data(Qt.UserRole)}\n  {path_item.data(Qt.UserRole + 1)}")
 
         if not paths_to_delete:
             return
@@ -346,7 +359,8 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Confirm Deletion",
-            f"This will permanently delete {len(paths_to_delete)} items. Continue?",
+            f"This will permanently delete {len(paths_to_delete)} items. Continue?"
+            + ("\n\n⚠ These selected items are NOT safe to delete:\n" + "\n".join(risky) if risky else ""),
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:

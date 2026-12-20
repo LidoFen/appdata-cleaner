@@ -139,10 +139,12 @@ def test_stop_ends_scan(tmp_path):
     assert len(items) < 50
 
 
-def test_store_python_packages_are_not_junk(tmp_path):
-    write(tmp_path, "Packages/PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0/LocalCache/local-packages/x.py")
+def test_store_python_packages_listed_with_warning(tmp_path):
+    write(tmp_path, "Packages/PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0/LocalCache/lp/x.py", 70)
     write(tmp_path, "Packages/SomeOtherApp_123/LocalCache/blob")
     found, _ = scan(tmp_path)
-    assert set(found) == {"Packages/SomeOtherApp_123/LocalCache"}
-    assert scanner.is_protected(
+    py = found["Packages/PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0/LocalCache"]
+    assert py.size == 70 and "Store Python" in py.warning
+    assert found["Packages/SomeOtherApp_123/LocalCache"].warning == ""
+    assert scanner.risk_warning(
         "C:\\Users\\me\\AppData\\Local\\Packages\\PythonSoftwareFoundation.Python.3.12_x\\LocalCache")

@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 
 import cleaner
 import theme
+import updater
 from scanner import Scanner, default_bases
 from version import VERSION
 
@@ -137,6 +138,45 @@ class DeleteWorker(QThread):
             results.append(cleaner.clean(p, self.permanent, self._stop.is_set))
             self.progress.emit(idx)
         self.finished.emit(results)
+
+
+class UpdateCheckWorker(QThread):
+    done = Signal(object, str)  # updater.Update or None, error text
+
+    def run(self):
+        try:
+            self.done.emit(updater.check(VERSION), "")
+        except Exception as e:  # offline, GitHub down, unexpected answer
+            self.done.emit(None, str(e) or type(e).__name__)
+
+
+class UpdateDownloadWorker(QThread):
+    progress = Signal(int)  # percent
+    done = Signal(str, str)  # path of the setup, error text (both empty if cancelled)
+
+    def __init__(self, update):
+        super().__init__()
+        self.update = update
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        last = -1
+
+        def progress(percent):
+            nonlocal last
+            if percent != last:
+                last = percent
+                self.progress.emit(percent)
+
+        try:
+            self.done.emit(updater.download(self.update, progress, self._stop.is_set), "")
+        except updater.Cancelled:
+            self.done.emit("", "")
+        except Exception as e:
+            self.done.emit("", str(e) or type(e).__name__)
 
 
 # ------------------------------------------------------------------- model
@@ -441,6 +481,9 @@ class MainWindow(QMainWindow):
         self.scan_worker = None
         self.delete_worker = None
         self.last_scan = None  # (seconds, dirs, errors, stopped)
+        self.update_worker = None  # checking or downloading
+        self.available = None  # updater.Update that can be installed
+        self.update_setup = ""  # downloaded and verified, ready to run
 
         self.model = ResultsModel(self)
         self.proxy = FilterProxy(self)
@@ -626,6 +669,10 @@ class MainWindow(QMainWindow):
         self.status_label = _label("Ready", "status")
         self.status_label.setMinimumWidth(100)
 
+        self.update_btn = QPushButton("Check for updates")
+        self.update_btn.setObjectName("flat")
+        self.update_btn.clicked.connect(self._on_update_button)
+
         self.permanent_box = QCheckBox("Delete permanently")
         self.permanent_box.setToolTip("Skip the Recycle Bin. Use this when items are too large "
                                       "or their paths too long for the Recycle Bin.")
@@ -640,6 +687,7 @@ class MainWindow(QMainWindow):
         row.setSpacing(12)
         row.addWidget(self.progress_bar)
         row.addWidget(self.status_label, 1)
+        row.addWidget(self.update_btn)
         row.addWidget(self.permanent_box)
         row.addWidget(self.delete_btn)
         return row
@@ -932,6 +980,115 @@ class MainWindow(QMainWindow):
             box.setDetailedText("\n".join(f"{r.path}\n    {r.reason}" for r in failed))
             box.exec()
 
+    # -- updates --------------------------------------------------------------
+    def _updating(self):
+        return bool(self.update_worker and self.update_worker.isRunning())
+
+    def _set_update_button(self, text, enabled=True, highlight=False):
+        self.update_btn.setText(text)
+        self.update_btn.setEnabled(enabled)
+        name = "update" if highlight else "flat"
+        if self.update_btn.objectName() != name:
+            self.update_btn.setObjectName(name)
+            self.update_btn.style().unpolish(self.update_btn)
+            self.update_btn.style().polish(self.update_btn)
+
+    def _on_update_button(self):
+        if self.update_setup:
+            self.install_update()
+        elif self.available:
+            self.offer_update()
+        else:
+            self.check_for_updates(asked=True)
+
+    def check_for_updates(self, asked=False):
+        """Ask GitHub for a newer version. Only says so if there is none when `asked`."""
+        if self._updating():
+            return
+        self._set_update_button("Checking…", enabled=False)
+        self.update_worker = UpdateCheckWorker()
+        self._update_asked = asked
+        self.update_worker.done.connect(self._update_checked)
+        self.update_worker.start()
+
+    def _update_checked(self, update, error):
+        self.update_worker.wait()
+        asked = self._update_asked
+        self.available = update
+        self.update_btn.setToolTip(error)
+        if update:
+            self._set_update_button(f"Update to v{update.version}", highlight=True)
+            if asked:
+                self.offer_update()
+        elif not asked:
+            self._set_update_button("Check for updates")
+        else:
+            self._set_update_button("Couldn’t check. Try again" if error else "Up to date")
+
+    def clean_up_update(self):
+        if not self._updating() and not self.update_setup:
+            updater.clean_up()
+
+    def offer_update(self):
+        installed = updater.is_installed()
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("Update available")
+        box.setText(f"AppData Cleaner v{self.available.version} is available. You have v{VERSION}.")
+        box.setInformativeText(
+            f"The app downloads it ({human(self.available.size)}), closes, and opens again updated." if installed else
+            "This copy was not installed with the setup, so it cannot update itself. "
+            "Download the new version from GitHub instead.")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Yes)
+        box.button(QMessageBox.Yes).setText("Update now" if installed else "Open download page")
+        box.button(QMessageBox.Cancel).setText("Later")
+        if box.exec() != QMessageBox.Yes:
+            return
+        if installed:
+            self.download_update()
+        else:
+            QDesktopServices.openUrl(QUrl(updater.RELEASES_URL))
+
+    def download_update(self):
+        if self._updating():
+            return
+        self._set_update_button("Downloading… 0%", enabled=False)
+        self.update_worker = UpdateDownloadWorker(self.available)
+        self.update_worker.progress.connect(self._update_progress)
+        self.update_worker.done.connect(self._update_downloaded)
+        self.update_worker.start()
+
+    def _update_progress(self, percent):
+        self._set_update_button(f"Downloading… {percent}%", enabled=False)
+
+    def _update_downloaded(self, setup, error):
+        self.update_worker.wait()
+        self.update_setup = setup
+        if not setup:
+            self._update_failed(error)
+        elif self._scanning() or self._deleting() or QApplication.activeModalWidget():
+            self._set_update_button("Restart to update", highlight=True)  # when the user is ready
+        else:
+            self.install_update()
+
+    def _update_failed(self, error):
+        self._set_update_button(f"Update to v{self.available.version}", highlight=True)
+        self.update_btn.setToolTip(error)
+        self.status_label.setText(f"The update could not be installed: {error}")
+
+    def install_update(self):
+        if self._deleting():
+            self.status_label.setText("Wait for the delete to finish, or stop it, before updating.")
+            return
+        try:
+            updater.launch(self.update_setup)
+        except OSError as e:
+            self.update_setup = ""
+            self._update_failed(str(e))
+            return
+        self.close()  # the setup is waiting for this, and starts the new version
+
     # -- window -------------------------------------------------------------
     def closeEvent(self, event):
         self.settings.setValue("geometry", self.saveGeometry())
@@ -941,6 +1098,13 @@ class MainWindow(QMainWindow):
         if self._deleting():
             self.delete_worker.stop()
             self.delete_worker.wait()
+        if self._updating():
+            if isinstance(self.update_worker, UpdateDownloadWorker):
+                self.update_worker.stop()
+            # a stalled connection must not keep the app open
+            if not self.update_worker.wait(3000):
+                self.update_worker.terminate()
+                self.update_worker.wait(1000)
         super().closeEvent(event)
 
 
@@ -1042,6 +1206,9 @@ def main():
     window = MainWindow()
     set_window_app_id(window)  # before show(): the taskbar button is made then
     window.show()
+    if getattr(sys, "frozen", False):  # not when run from source
+        window.check_for_updates()
+        QTimer.singleShot(20_000, window.clean_up_update)  # the setup that opened us has ended by then
     sys.exit(app.exec())
 
 

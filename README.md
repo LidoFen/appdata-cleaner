@@ -35,9 +35,16 @@ A Windows tool that finds the cache, temp, log and crash-dump junk that apps lea
 
 ## Download
 
-Get `AppDataCleaner.exe` from the [latest release](https://github.com/LidoFen/appdata-cleaner/releases/latest). It is a single file: no install and no Python needed. Double-click it to start.
+From the [latest release](https://github.com/LidoFen/appdata-cleaner/releases/latest), get one of:
 
-Windows SmartScreen may warn about it because the file is not signed: click **More info** → **Run anyway**.
+- **`AppDataCleaner-Setup.exe`** (recommended): installs the app for your user, with a Start menu entry and an uninstaller in Windows' **Installed apps**. No administrator rights needed, and it keeps itself up to date
+- **`AppDataCleaner.exe`**: a single file that runs without installing. It tells you about new versions but does not replace itself
+
+Neither needs Python. Windows SmartScreen may warn about them because they are not signed: click **More info** → **Run anyway**.
+
+### Updates
+
+The app asks GitHub for a newer version each time it starts. If there is one, an **Update to v…** button appears at the bottom of the window. Click it and the app downloads the new version, checks it against the SHA-256 that GitHub lists, closes, and opens again updated. **Check for updates** looks again at any time. Nothing is installed without your click. The app sends nothing about you or your files.
 
 You can also run it from source or build the `.exe` yourself (see below).
 
@@ -64,20 +71,22 @@ Double-click `run.bat`. The first run creates a `venv\` folder inside the projec
 
 `build_simple.bat` runs `build_app.py` instead, which builds the same single file and also leaves out unused modules.
 
+To build the setup as well, install [Inno Setup](https://jrsoftware.org/isdl.php) 6.3 or newer and run `python tools/build_setup.py` after building the `.exe`. It makes `dist\AppDataCleaner-Setup.exe` from `installer\setup.iss`.
+
 ### Publishing a release
 
 The tag sets the version shown in the window and in the exe's properties. For your own builds, set it with `python tools/set_version.py 1.2.0`.
 
-Push a version tag and GitHub builds the `.exe` and publishes it as a release:
+Push a version tag and GitHub builds the `.exe` and the setup and publishes them as a release. Installed copies offer the update once the setup is attached:
 
 ```
 git tag v1.1.0
 git push origin v1.1.0
 ```
 
-Or, from the GitHub website or app: **Releases** → **Draft a new release**, type a new tag such as `v1.1.0`, and publish. The `.exe` is attached a few minutes later.
+Or, from the GitHub website or app: **Releases** → **Draft a new release**, type a new tag such as `v1.1.0`, and publish. Both files are attached a few minutes later.
 
-The workflow is `.github/workflows/release.yml`. It runs the same PyInstaller command as `build.bat`. Pull requests build the `.exe` too, so a broken build shows up before you tag; that copy is under the run's **Artifacts** and is not released.
+The workflow is `.github/workflows/release.yml`. It runs the same PyInstaller command as `build.bat`. Pull requests build both files too, and install, update and uninstall the app for real (`tests/e2e/`), so a broken build shows up before you tag; those copies are under the run's **Artifacts** and are not released.
 
 ## Development
 
@@ -96,9 +105,11 @@ venv\Scripts\python tools/make_icon.py               # regenerate icon.ico and i
 | `cleaner.py` | Deletes items: Temp handling, files in use, what is left |
 | `recyclebin.py` | Recycle Bin through the Windows API, refusing what can't be recycled |
 | `fsinfo.py` | Fast folder listing and on-disk sizes (Windows API, with an `os.scandir` fallback) |
+| `updater.py` | Finds, downloads, verifies and starts updates |
+| `installer/setup.iss` | The Windows setup (Inno Setup) |
 | `theme.py` | Light/dark Windows 11 style and accent colour |
 | `tests/` | Unit tests and a window smoke test |
 | `version.py` | The app version |
-| `tools/` | Scan benchmark, icon generator, version setter |
+| `tools/` | Scan benchmark, icon generator, version setter, setup builder |
 
 GitHub Actions runs the tests (`.github/workflows/ci.yml`) on Windows and Linux for every pull request and every push to `master`. A pull request can only be trusted once its checks are green.

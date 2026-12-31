@@ -191,6 +191,8 @@ QPushButton#primary:disabled, QPushButton#danger:disabled {{
 QPushButton#flat {{ background: transparent; border: none; color: {t.accent}; padding: 6px 8px; }}
 QPushButton#flat:hover {{ background: {t.surface_alt}; }}
 QPushButton#flat:disabled {{ color: {t.muted}; }}
+QPushButton#update {{ background: {t.accent}; color: {t.on_accent}; border: none; padding: 6px 12px; }}
+QPushButton#update:hover {{ background: {t.accent_hover}; }}
 QPushButton#segment {{ border-radius: 0; padding: 5px 14px; margin: 0; }}
 QPushButton#segment[first="true"] {{ border-top-left-radius: 6px; border-bottom-left-radius: 6px; }}
 QPushButton#segment[last="true"] {{ border-top-right-radius: 6px; border-bottom-right-radius: 6px; }}

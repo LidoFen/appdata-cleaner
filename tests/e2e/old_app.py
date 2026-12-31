@@ -21,7 +21,7 @@ from PySide6.QtCore import QTimer  # noqa: E402
 appdata_cleaner.QMessageBox.exec = lambda self: appdata_cleaner.QMessageBox.Yes
 
 
-log = open(os.path.join(os.environ["LOCALAPPDATA"], "e2e-old-app.log"), "w", encoding="utf-8")
+log = open(os.path.join(os.environ["LOCALAPPDATA"], "e2e-old-app.log"), "a", encoding="utf-8")
 seen = []
 
 
@@ -40,5 +40,6 @@ def press_update():
 appdata_cleaner.make_app()
 timer = QTimer()
 timer.timeout.connect(press_update)
-timer.start(1000)
+if not os.environ.get("E2E_PASSIVE"):
+    timer.start(1000)
 appdata_cleaner.main()

@@ -37,8 +37,9 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-; Close a copy that is still open instead of failing on the locked file.
-CloseApplications=force
+; Close a copy that is still open instead of failing on the locked file. Not
+; "force": that would also kill another program that is only reading the file.
+CloseApplications=yes
 RestartApplications=no
 Compression=lzma2
 SolidCompression=yes
@@ -75,6 +76,9 @@ Type: filesandordirs; Name: "{localappdata}\AppDataCleaner\updates"
 Type: dirifempty; Name: "{localappdata}\AppDataCleaner"
 
 [Code]
+var
+  Installed: Boolean;
+
 function IsUpdate: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
@@ -110,6 +114,28 @@ begin
   begin
     Sleep(250);
     Tries := Tries + 1;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    Installed := True;
+end;
+
+{ An update that failed (a locked file, a full disk) must not leave the user
+  without the app they had open: open the version that is still there. }
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+begin
+  if Installed or (ExpandConstant('{param:relaunch|0}') <> '1') then
+    Exit;
+  try
+    Log('The update failed: opening the installed version again');
+    Exec(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
+  except
+    Log(GetExceptionMessage);
   end;
 end;
 

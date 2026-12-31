@@ -19,6 +19,7 @@ function Wait-Until($seconds, [scriptblock]$test) {
     while ((Get-Date) -lt $end) { if (& $test) { return $true }; Start-Sleep -Milliseconds 500 }
     return $false
 }
+function Find-Window { ((Get-Process AppDataCleaner -ErrorAction SilentlyContinue).MainWindowTitle -join "").Trim() -eq "AppData Cleaner" }
 function Same-File { try { (Get-FileHash $exe -ErrorAction Stop).Hash -eq $new } catch { $false } }
 
 Write-Host "--- install"
@@ -42,42 +43,34 @@ Copy-Item $setup server
     browser_download_url = "http://127.0.0.1:8765/AppDataCleaner-Setup.exe"
     digest = "sha256:" + (Get-FileHash $setup).Hash.ToLower() }) } |
     ConvertTo-Json -Depth 5 | Set-Content server\release.json -Encoding ascii
-
-# TEMPORARY: repeat the update to find an intermittent hang
-foreach ($mode in "original", "fixed") { foreach ($n in 1..8) {
-    Get-Process AppDataCleaner -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep 2
-    Copy-Item old\AppDataCleaner.exe $exe -Force
-    $oldTime = (Get-Item $exe).Length
-    $server = Start-Process python "-m http.server 8765 --bind 127.0.0.1 --directory server" -PassThru -RedirectStandardError server.log -RedirectStandardOutput server.out
-    if ($mode -eq "fixed") {
-        Wait-Until 20 { try { (Invoke-WebRequest http://127.0.0.1:8765/release.json).StatusCode -eq 200 } catch { $false } } | Out-Null
-    }
-    $start = Get-Date
-    Start-Process $exe
-    if ($mode -eq "original") { $ok = Wait-Until 30 { Same-File } }
-    else { $ok = Wait-Until 30 { (Get-Item $exe -ErrorAction SilentlyContinue).Length -eq (Get-Item dist\AppDataCleaner.exe).Length } }
-    Write-Host ("LOOP {0} {1}: {2} after {3:n1} s" -f $mode, $n, $ok, ((Get-Date) - $start).TotalSeconds)
-    if (-not $ok) {
-        Get-CimInstance Win32_Process | Where-Object { $_.Name -like "AppDataCleaner*" } | ForEach-Object { Write-Host "  proc" $_.ProcessId $_.ParentProcessId $_.CommandLine }
-        foreach ($log in "$env:LOCALAPPDATA\e2e-old-app.log", "server.log", "$env:LOCALAPPDATA\AppDataCleaner\updates\setup.log") {
-            Write-Host "  --- $log"; Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Last 60 | Out-Host
-        }
-        Get-Process AppDataCleaner-Setup* -ErrorAction SilentlyContinue | Stop-Process -Force
-    }
-    Start-Sleep 3
-    Stop-Process $server -Force
-    Remove-Item "$env:LOCALAPPDATA\AppDataCleaner\updates\setup.log" -ErrorAction SilentlyContinue
-} }
-Get-Process AppDataCleaner -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep 2
-Copy-Item old\AppDataCleaner.exe $exe -Force
 $server = Start-Process python "-m http.server 8765 --bind 127.0.0.1 --directory server" -PassThru -RedirectStandardError server.log -RedirectStandardOutput server.out
 try {
+    Assert (Wait-Until 20 { try { (Invoke-WebRequest http://127.0.0.1:8765/release.json).StatusCode -eq 200 } catch { $false } }) "test server is up"
+
+    # The app must come back even if the setup cannot replace it.
+    $me = "$env:USERDOMAIN\$env:USERNAME"
+    icacls $folder /deny "${me}:(DC)" | Out-Null
+    icacls $exe /deny "${me}:(DE,WD,AD)" | Out-Null
     $old = Start-Process $exe -PassThru
-    Assert (Wait-Until 90 { Same-File }) "the old version replaced itself with $version"
-    Assert (Wait-Until 5 { $old.HasExited }) "the old version closed"
-    Assert (Wait-Until 60 { ((Get-Process AppDataCleaner -ErrorAction SilentlyContinue).MainWindowTitle -join "").Trim() -eq "AppData Cleaner" }) "the new version opened by itself"
+    Assert (Wait-Until 60 { $old.HasExited }) "the old version closed for an update that will fail"
+    Assert (Wait-Until 60 { Get-Process AppDataCleaner -ErrorAction SilentlyContinue }) "the app opened again after the failed update"
+    Get-Process AppDataCleaner* | Stop-Process -Force
+    Start-Sleep -Seconds 2
+    icacls $exe /remove:d $me | Out-Null
+    icacls $folder /remove:d $me | Out-Null
+    Assert (-not (Same-File)) "still the old version"
+
+    # A second window is open too, and does not press the button.
+    $env:E2E_PASSIVE = "1"
+    $second = Start-Process $exe -PassThru
+    Assert (Wait-Until 30 { Find-Window }) "a second window is open"
+    $env:E2E_PASSIVE = ""
+    $old = Start-Process $exe -PassThru
+    # Only looks at the size: opening the file could get in the setup's way.
+    Assert (Wait-Until 90 { (Get-Item $exe -ErrorAction SilentlyContinue).Length -eq (Get-Item dist\AppDataCleaner.exe).Length }) "the old version replaced itself with $version"
+    Assert (Wait-Until 5 { $old.HasExited -and $second.HasExited }) "both old windows closed"
+    Assert (Wait-Until 60 { Find-Window }) "the new version opened by itself"
+    Assert (Same-File) "the installed file is the new one"
     Start-Sleep -Seconds 5
     Assert (Get-Process AppDataCleaner -ErrorAction SilentlyContinue) "and stays open"
     Assert (Wait-Until 30 { -not (Test-Path "$env:LOCALAPPDATA\AppDataCleaner\updates\AppDataCleaner-Setup.exe") }) "the downloaded setup is cleaned up"
@@ -87,7 +80,7 @@ try {
         ForEach-Object { Write-Host $_.ProcessId $_.ParentProcessId $_.CommandLine }
     Get-Process | Where-Object MainWindowTitle | ForEach-Object { Write-Host $_.Id $_.ProcessName ":" $_.MainWindowTitle }
     Get-ChildItem "$env:LOCALAPPDATA\AppDataCleaner" -Recurse -File | ForEach-Object { Write-Host $_.FullName $_.Length }
-    foreach ($log in "server.log", "$env:LOCALAPPDATA\AppDataCleaner\updates\setup.log") {
+    foreach ($log in "server.log", "$env:LOCALAPPDATA\e2e-old-app.log", "$env:LOCALAPPDATA\AppDataCleaner\updates\setup.log") {
         Write-Host "--- $log"
         Get-Content $log -ErrorAction SilentlyContinue | Out-Host
     }

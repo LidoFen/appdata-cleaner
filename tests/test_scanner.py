@@ -46,7 +46,7 @@ def scan(root: Path, depth=0):
 @pytest.mark.parametrize("name", [
     "Cache", "cache", "Code Cache", "GPUCache", "Cache_Data", "D3DSCache", "INetCache",
     "ShaderCache", "CacheStorage", "Temp", "tmp", "TempState", "logs", "Log",
-    "Crashes", "CrashDumps", "Crash Reports", "Crashpad", "minidumps", "Temporary Internet Files",
+    "Crashes", "CrashDumps", "Crash Reports", "Crashpad", "minidumps", "CachedData", "Temporary Internet Files",
 ])
 def test_junk_dir_names(name):
     assert is_junk_dir_name(name)
@@ -207,3 +207,29 @@ def test_newest_mtime(tmp_path):
     found, _ = scan(tmp_path)
     assert found["App/Cache"].newest_mtime == 1_700_000_000
     assert found["App/x.log"].newest_mtime == 1_650_000_000
+
+
+@pytest.mark.parametrize("name", [
+    "app.log.1", "app.log.old", "app.log.gz", "app.log.3.gz", "app.LOG.2026-12-31", "x.dmp.bak",
+])
+def test_rotated_logs_are_junk(name):
+    assert is_junk_file_name(name)
+
+
+@pytest.mark.parametrize("name", [
+    "UsrClass.dat.LOG1", "app.log.json", "data.1", "photo.old", "backup.gz", "app.login.1", ".log.1",
+])
+def test_not_rotated_logs(name):
+    assert not is_junk_file_name(name)
+
+
+def test_database_journals_are_listed_with_caution(tmp_path):
+    for rel in ("Web/leveldb/000003.log", "Web/leveldb/CURRENT", "Web/leveldb/MANIFEST-000001",
+                "Win/edb.log", "Win/V0100012.log", "Win/edb.chk", "Win/setup-report.log",
+                "Plain/000003.log"):
+        write(tmp_path, rel)
+    found, _ = scan(tmp_path)
+    assert {k: v.caution for k, v in found.items()} == {
+        "Web/leveldb/000003.log": True, "Win/edb.log": True, "Win/V0100012.log": True,
+        "Win/setup-report.log": False, "Plain/000003.log": False,
+    }

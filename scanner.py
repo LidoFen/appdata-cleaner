@@ -6,8 +6,12 @@ What counts as junk:
   * a folder whose name is a junk word ("Cache", "GPUCache", "Code Cache",
     "Temp", "TempState", "logs", "tmp", "CrashDumps", "Crash Reports", ...).
     The whole folder is reported once, with everything inside it.
-  * a loose file with a junk extension (.log, .dmp, .tmp, ...) that is not
-    already inside a junk folder.
+  * a loose file with a junk extension (.log, .dmp, .tmp, ...), or an old
+    numbered or packed copy of one (app.log.1, app.log.old, app.log.gz), that
+    is not already inside a junk folder.
+
+Some databases keep their newest data in files that end in .log. Those are
+listed like any other file, but marked with Item.caution.
 
 How it walks:
   * never follows symlinks, junctions or other reparse points, so nothing is
@@ -39,7 +43,7 @@ _LONG_PREFIX = "\\\\?\\"
 
 # Words that, as a whole word of a folder name, mark the folder as junk.
 JUNK_WORDS = {
-    "cache", "caches", "cachestorage",
+    "cache", "caches", "cached", "cachestorage",
     "temp", "tmp", "temporary",
     "crash", "crashes", "crashdumps", "crashpad",
     "dump", "dumps", "minidump", "minidumps",
@@ -51,6 +55,19 @@ JUNK_WORDS = {
 JUNK_SUFFIXES = ("cache",)
 
 JUNK_FILE_EXTENSIONS = {".log", ".dmp", ".mdmp", ".hdmp", ".tmp", ".temp"}
+
+# What log rotation adds after the real extension: app.log.1, app.log.old,
+# app.log.2026-12-31, app.log.3.gz
+_ROTATED_RE = re.compile(
+    r"\.(?:log|dmp|mdmp|hdmp|tmp|temp)(?:\.(?:\d[\d._-]*|old|bak|prev|previous|gz|zip|bz2|xz|zst|7z))+$",
+    re.IGNORECASE)
+
+# Database journals named .log. They hold data the app saved recently, not
+# messages. Recognised by the files next to them, not by which app it is:
+#   LevelDB (Chromium, Electron, ...): 000003.log beside CURRENT and MANIFEST-*
+#   ESE / Jet Blue (Windows apps):     edb.log, V0100012.log beside *.chk or *.jrs
+_LEVELDB_LOG_RE = re.compile(r"\d{6,}\.log", re.IGNORECASE)
+_ESE_LOG_RE = re.compile(r"[a-z][a-z0-9]{2}(?:[0-9a-f]{5}|[0-9a-f]{8}|tmp)?\.log", re.IGNORECASE)
 
 _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -69,7 +86,23 @@ def is_junk_dir_name(name: str) -> bool:
 
 def is_junk_file_name(name: str) -> bool:
     dot = name.rfind(".")  # same rule as os.path.splitext, but cheaper
-    return dot > 0 and name[dot:].lower() in JUNK_FILE_EXTENSIONS
+    if dot <= 0:
+        return False
+    if name[dot:].lower() in JUNK_FILE_EXTENSIONS:
+        return True
+    # cheap test first: this runs for every file in AppData
+    return name.find(".", 1) < dot and _ROTATED_RE.search(name, 1) is not None
+
+
+def database_logs(log_names, all_names):
+    """Which of the .log files in one folder are a database's journal."""
+    names = [n.lower() for n in all_names]
+    found = set()
+    if "current" in names and any(n.startswith("manifest-") for n in names):
+        found.update(n for n in log_names if _LEVELDB_LOG_RE.fullmatch(n))
+    if any(n.endswith((".chk", ".jrs")) for n in names):
+        found.update(n for n in log_names if _ESE_LOG_RE.fullmatch(n))
+    return found
 
 
 def to_long_path(path: str) -> str:
@@ -91,6 +124,7 @@ class Item:
     files: int = 1
     apparent_size: int = 0  # sum of logical file sizes (what file properties show)
     newest_mtime: float = 0.0  # last change of anything inside, seconds since epoch
+    caution: bool = False  # a database's journal: deleting it can lose app data
 
 
 @dataclass
@@ -182,6 +216,7 @@ class Scanner:
     def _scan_dir(self, path, depth, out):
         """Report junk directly inside path; return sub-folders to descend."""
         to_descend = []
+        names, loose = [], []  # files here; junk ones wait until all names are known
         if self.stop_event.is_set():
             return to_descend
         self._current = path
@@ -198,11 +233,17 @@ class Scanner:
                             out.put(item)
                     elif self.max_depth <= 0 or depth + 1 <= self.max_depth:
                         to_descend.append(full)
-                elif size and is_junk_file_name(name):
-                    if self._first_time(key):
-                        out.put(Item(to_display_path(full), disk, "file", 1, size, mtime))
+                else:
+                    names.append(name)
+                    if size and is_junk_file_name(name) and self._first_time(key):
+                        loose.append((name, Item(to_display_path(full), disk, "file", 1, size, mtime)))
         except OSError:
             self.stats.add(errors=1)
+        if loose:
+            risky = database_logs([n for n, _ in loose], names)
+            for name, item in loose:
+                item.caution = name in risky
+                out.put(item)
         self.stats.add(dirs_scanned=1)
         return to_descend
 
@@ -239,6 +280,14 @@ class Scanner:
             except OSError:
                 self.stats.add(errors=1)
         return Item(to_display_path(top), disk_total, "dir", files, apparent, newest)
+
+    def measure_file(self, path):
+        """Item for one file, or None if it is gone."""
+        folder, wanted = os.path.split(path)
+        for name, full, kind, size, disk, mtime, _k in self._list_dir(folder, lambda n: n == wanted):
+            if name == wanted and kind == fsinfo.FILE:
+                return Item(to_display_path(full), disk, "file", 1, size, mtime)
+        return None
 
     def dir_size(self, top):
         """Disk bytes and file count under top (kept for callers of the old API)."""

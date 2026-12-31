@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 
 import appdata_cleaner  # noqa: E402
+import cleaner  # noqa: E402
 from appdata_cleaner import QMessageBox  # noqa: E402
 
 
@@ -96,20 +97,20 @@ def test_select_and_delete_permanently(app, fake_appdata):
     assert not (root / "App/debug.log").exists()
     assert (root / "App/keep.json").exists()
     assert win.model.rowCount() == 0
-    assert f"Freed {freed} from 3 items" in win.status_label.text()
+    assert f"Freed {freed}. Deleted 3 items." in win.status_label.text()
 
 
 def test_recycle_bin_failure_keeps_rows(app, fake_appdata, monkeypatch):
     root = fake_appdata
     recycled = []
 
-    def fake_recycle(path):
+    def fake_recycle(path, stopped):
         if path.endswith("debug.log"):
             raise OSError("in use")
         recycled.append(path)
-        appdata_cleaner.delete_permanently(path)
+        cleaner.delete_permanently(path)
 
-    monkeypatch.setattr(appdata_cleaner, "move_to_recycle_bin", fake_recycle)
+    monkeypatch.setattr(cleaner, "move_to_recycle_bin", fake_recycle)
     shown = []
     monkeypatch.setattr(QMessageBox, "exec", lambda self: shown.append(self.text()) or QMessageBox.Yes)
     win = scanned_window(app, root)
@@ -155,3 +156,84 @@ def test_checkbox_tick_is_a_png_outside_temp(app, tmp_path, monkeypatch):
         # the tick has opaque white pixels
         assert any(image.pixelColor(x, y).alpha() > 200
                    for x in range(image.width()) for y in range(image.height()))
+
+
+def test_age_filter(app, fake_appdata):
+    old = fake_appdata / "App/debug.log"
+    os.utime(old, (1, 1_600_000_000))
+    win = scanned_window(app, fake_appdata)
+    assert win.proxy.rowCount() == 3
+    win.age_combo.setCurrentIndex(win.age_combo.findData(30))
+    assert [win.proxy.data(win.proxy.index(r, 0), appdata_cleaner.PATH_ROLE)
+            for r in range(win.proxy.rowCount())] == [str(old)]
+    win.age_combo.setCurrentIndex(0)
+    assert win.proxy.rowCount() == 3
+
+
+def test_confirmation_mentions_hidden_and_app_data_items(app, fake_appdata, monkeypatch):
+    db = fake_appdata / "App/leveldb"
+    db.mkdir()
+    for name in ("CURRENT", "MANIFEST-000001", "000003.log"):
+        (db / name).write_bytes(b"x" * 100)
+    asked = []
+    monkeypatch.setattr(QMessageBox, "exec",
+                        lambda self: asked.append(self.informativeText()) or QMessageBox.Cancel)
+    win = scanned_window(app, fake_appdata)
+    names = [win.model.data(win.model.index(r, appdata_cleaner.COL_NAME)) for r in range(win.model.rowCount())]
+    assert [n for n in names if appdata_cleaner.CAUTION_LABEL in n] == [
+        f"{appdata_cleaner.CAUTION_LABEL}  ·  000003.log"]
+    win.select_all()
+    win.filter_edit.setText("debug")
+    win.start_delete()
+    assert "3 ticked items not shown by the current filter" in asked[0]
+    assert "1 ticked item marked" in asked[0]
+    assert (db / "000003.log").exists()
+
+
+def test_stop_delete_keeps_the_rest(app, fake_appdata, monkeypatch):
+    win = scanned_window(app, fake_appdata)
+
+    def stop_after_first(path, stopped):
+        cleaner.delete_permanently(path)
+        win.delete_worker.stop()
+
+    monkeypatch.setattr(cleaner, "move_to_recycle_bin", stop_after_first)
+    win.select_all()
+    win.start_delete()
+    assert win.scan_btn.text() == "Stop" and win.scan_btn.isEnabled()
+    wait_for(app, win.delete_worker)
+    assert win.model.rowCount() == win.model.checked_count == 2
+    assert win.status_label.text().startswith("Stopped. Moved")
+    assert win.scan_btn.text() == "Scan"
+
+
+def test_temp_leftovers_shrink_the_row_without_a_warning(app, fake_appdata, monkeypatch):
+    temp = fake_appdata / "Temp"
+    temp.mkdir()
+    (temp / "free").write_bytes(b"x" * 50_000)
+    (temp / "busy").write_bytes(b"x" * 5_000)
+    real = cleaner._remove_one
+
+    def remove(path, is_dir):
+        if path.endswith("busy"):
+            raise PermissionError(13, "in use")
+        real(path, is_dir)
+
+    monkeypatch.setattr(cleaner, "_remove_one", remove)
+    shown = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: shown.append(self.text()) or QMessageBox.Yes)
+    win = scanned_window(app, fake_appdata)
+    win.permanent_box.setChecked(True)
+    win.select_all()
+    win.start_delete()
+    wait_for(app, win.delete_worker)
+    (row,) = win.model.rows
+    assert row.path == str(temp) and row.files == 1 and not row.checked
+    assert 5_000 <= row.size < 50_000 and win.model.total_bytes == row.size
+    assert "Temp files in use were kept" in win.status_label.text()
+    assert len(shown) == 1  # only the confirmation
+
+
+def test_window_shows_the_version(app):
+    from version import VERSION
+    assert appdata_cleaner.MainWindow().version_label.text() == f"v{VERSION}"

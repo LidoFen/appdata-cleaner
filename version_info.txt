@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(1, 2, 0, 0),
+    prodvers=(1, 2, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
           [
             StringStruct(u'CompanyName', u''),
             StringStruct(u'FileDescription', u'AppData Cleaner - Clean temporary files and cache'),
-            StringStruct(u'FileVersion', u'1.0.0.0'),
+            StringStruct(u'FileVersion', u'1.2.0'),
             StringStruct(u'InternalName', u'AppDataCleaner'),
             StringStruct(u'LegalCopyright', u''),
             StringStruct(u'OriginalFilename', u'AppDataCleaner.exe'),
             StringStruct(u'ProductName', u'AppData Cleaner'),
-            StringStruct(u'ProductVersion', u'1.0.0.0')
+            StringStruct(u'ProductVersion', u'1.2.0')
           ]
         )
       ]

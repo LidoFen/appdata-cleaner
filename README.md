@@ -11,8 +11,9 @@ A Windows tool that finds the cache, temp, log and crash-dump junk that apps lea
 ### Scanning
 
 - Scans the Roaming, Local and LocalLow AppData folders at any depth by default (browser caches live 5+ levels down). **Search depth** can limit it, and the app remembers your choice
-- Finds cache, temp, log, crash report and dump folders (`Cache`, `GPUCache`, `Code Cache`, `Temp`, `logs`, `tmp`, `CrashDumps`, ...) by whole words, so `Templates` or `Reporter` are not flagged
-- Finds loose junk files (`.log`, `.dmp`, `.mdmp`, `.hdmp`, `.tmp`, `.temp`) outside junk folders
+- Finds cache, temp, log, crash report and dump folders (`Cache`, `GPUCache`, `Code Cache`, `CachedData`, `Temp`, `logs`, `tmp`, `CrashDumps`, ...) by whole words, so `Templates` or `Reporter` are not flagged
+- Finds loose junk files (`.log`, `.dmp`, `.mdmp`, `.hdmp`, `.tmp`, `.temp`) outside junk folders, and their old copies (`.log.1`, `.log.old`, `.log.gz`)
+- Marks `.log` files that are really a database's journal with **⚠ app data** (LevelDB in Chrome and Electron apps, Windows' ESE databases). They hold recently saved data, so deleting them can lose settings or sign you out
 - Treats every app the same: no per-app exclusions or special cases, so you see everything with its size and decide yourself
 - Never follows symlinks or junctions, so nothing is counted twice and link loops can't trap the scan
 - Keeps going past unreadable folders and paths longer than 260 characters
@@ -25,14 +26,16 @@ A Windows tool that finds the cache, temp, log and crash-dump junk that apps lea
 - Windows 11 look that follows the Windows light/dark setting and accent colour. Set `APPDATA_CLEANER_THEME=light` or `dark` to force one
 - Summary cards with the junk found, what is selected and the last scan, updated live while the scan runs
 - Results appear as they are found, biggest first, with **Name**, **Location**, **Last changed**, **Files** and **Size** columns; size bars show the big items at a glance
-- Filter box and **All / Folders / Files** buttons to narrow the list
+- Filter box, **All / Folders / Files** buttons and an age filter (unchanged for 7, 30, 90 days or a year) to narrow the list
 - Right-click menu: show in File Explorer, copy path, tick or untick the selected rows
-- Moves items to the Recycle Bin by default; permanent delete is opt-in
+- Moves items to the Recycle Bin by default; permanent delete is opt-in. An item Windows cannot recycle (too big, bin turned off) is left alone, never deleted silently
+- `Temp` and `tmp` folders are emptied but kept. Files in use stay, and the list shows what is left
+- Deleting can be stopped at any time
 - Its own icon in the title bar, taskbar and the built `.exe`
 
 ## Download
 
-Get `AppDataCleaner.exe` from the [latest release](https://github.com/LidoFen/appdata-cleaner/releases/latest). It is a single file: no install and no Python needed. Right-click it → **Run as administrator**.
+Get `AppDataCleaner.exe` from the [latest release](https://github.com/LidoFen/appdata-cleaner/releases/latest). It is a single file: no install and no Python needed. Double-click it to start.
 
 Windows SmartScreen may warn about it because the file is not signed: click **More info** → **Run anyway**.
 
@@ -40,11 +43,11 @@ You can also run it from source or build the `.exe` yourself (see below).
 
 ## Usage
 
-1. Run as Administrator (the app asks for it and closes otherwise)
+1. Start the app. It does not need administrator rights; run it as administrator only if you want to remove protected files. With a different administrator account it scans that account's AppData, not yours
 2. Click **Scan** (F5). Results appear while the scan runs; the button turns into **Stop** (Esc) to end it early
-3. Narrow the list with the filter box (Ctrl+F) or the **All / Folders / Files** buttons
+3. Narrow the list with the filter box (Ctrl+F) the **All / Folders / Files** buttons or the age filter
 4. Tick what you want to clean (Space ticks the highlighted rows, or use **Select all** / **Select none**)
-5. Click **Move to Recycle Bin** (Del). Tick **Delete permanently** to skip the Recycle Bin, for items it refuses (very large or very long paths)
+5. Click **Move to Recycle Bin** (Del). Tick **Delete permanently** to skip the Recycle Bin, for items it refuses (very large or very long paths). **Stop** (Esc) ends a delete early
 
 ⚠️ **Warning**: with **Delete permanently** ticked, items cannot be restored.
 
@@ -52,16 +55,18 @@ You can also run it from source or build the `.exe` yourself (see below).
 
 Needs Windows 10 or 11 and Python 3 on the `PATH`.
 
-Right-click `run.bat` → **Run as administrator**. The first run creates a `venv\` folder inside the project and installs the dependencies there (`PySide6`, `humanize`), so nothing is installed into your system Python. Later runs reuse it. The app starts without a console window, and the `run.bat` window closes once it is up. Delete `venv\` to remove everything.
+Double-click `run.bat`. The first run creates a `venv\` folder inside the project and installs the dependencies there (`PySide6`, `humanize`), so nothing is installed into your system Python. Later runs reuse it. The app starts without a console window, and the `run.bat` window closes once it is up. Delete `venv\` to remove everything.
 
 ## Building the .exe
 
 1. Create `venv\` once, with `run.bat` or `setup.bat`
 2. Run `build.bat`. It installs PyInstaller into `venv\` if needed and builds a single windowed file, `dist\AppDataCleaner.exe`, with the app icon
 
-`build_simple.bat` runs `build_app.py` instead, which builds the same single file and also adds the version info from `version_info.txt` and leaves out unused modules.
+`build_simple.bat` runs `build_app.py` instead, which builds the same single file and also leaves out unused modules.
 
 ### Publishing a release
+
+The tag sets the version shown in the window and in the exe's properties. For your own builds, set it with `python tools/set_version.py 1.2.0`.
 
 Push a version tag and GitHub builds the `.exe` and publishes it as a release:
 
@@ -88,9 +93,12 @@ venv\Scripts\python tools/make_icon.py               # regenerate icon.ico and i
 | --- | --- |
 | `appdata_cleaner.py` | The window: results table, filter, delete, icon |
 | `scanner.py` | Walks the AppData folders and decides what is junk |
+| `cleaner.py` | Deletes items: Temp handling, files in use, what is left |
+| `recyclebin.py` | Recycle Bin through the Windows API, refusing what can't be recycled |
 | `fsinfo.py` | Fast folder listing and on-disk sizes (Windows API, with an `os.scandir` fallback) |
 | `theme.py` | Light/dark Windows 11 style and accent colour |
 | `tests/` | Unit tests and a window smoke test |
-| `tools/` | Scan benchmark and icon generator |
+| `version.py` | The app version |
+| `tools/` | Scan benchmark, icon generator, version setter |
 
 GitHub Actions runs the tests (`.github/workflows/ci.yml`) on Windows and Linux for every pull request and every push to `master`. A pull request can only be trusted once its checks are green.

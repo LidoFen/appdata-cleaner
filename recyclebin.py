@@ -23,8 +23,10 @@ class InUse(OSError):
     """A running app has the item open, or Windows denied access to it."""
 
 
-# sharing violation, lock violation, access denied; plain and copy-engine codes
-_IN_USE_CODES = {0x80070020, 0x80070021, 0x80070005, 0x80270021, 0x80270022, 0x80270024, 0x80270025}
+# sharing violation, lock violation, access denied, needs administrator:
+# plain Windows codes, then the copy engine's own (COPYENGINE_E_*, sherrors.h)
+_IN_USE_CODES = {0x80070020, 0x80070021, 0x80070005,
+                 0x80270002, 0x80270021, 0x80270022, 0x80270027, 0x80270028}
 
 _FLAGS = (
     0x0004 | 0x0010 | 0x0200 | 0x0400  # FOF_NO_UI: silent, no prompts, no error boxes

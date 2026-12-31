@@ -42,6 +42,36 @@ Copy-Item $setup server
     browser_download_url = "http://127.0.0.1:8765/AppDataCleaner-Setup.exe"
     digest = "sha256:" + (Get-FileHash $setup).Hash.ToLower() }) } |
     ConvertTo-Json -Depth 5 | Set-Content server\release.json -Encoding ascii
+
+# TEMPORARY: repeat the update to find an intermittent hang
+foreach ($mode in "original", "fixed") { foreach ($n in 1..8) {
+    Get-Process AppDataCleaner -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep 2
+    Copy-Item old\AppDataCleaner.exe $exe -Force
+    $oldTime = (Get-Item $exe).Length
+    $server = Start-Process python "-m http.server 8765 --bind 127.0.0.1 --directory server" -PassThru -RedirectStandardError server.log -RedirectStandardOutput server.out
+    if ($mode -eq "fixed") {
+        Wait-Until 20 { try { (Invoke-WebRequest http://127.0.0.1:8765/release.json).StatusCode -eq 200 } catch { $false } } | Out-Null
+    }
+    $start = Get-Date
+    Start-Process $exe
+    if ($mode -eq "original") { $ok = Wait-Until 30 { Same-File } }
+    else { $ok = Wait-Until 30 { (Get-Item $exe -ErrorAction SilentlyContinue).Length -eq (Get-Item dist\AppDataCleaner.exe).Length } }
+    Write-Host ("LOOP {0} {1}: {2} after {3:n1} s" -f $mode, $n, $ok, ((Get-Date) - $start).TotalSeconds)
+    if (-not $ok) {
+        Get-CimInstance Win32_Process | Where-Object { $_.Name -like "AppDataCleaner*" } | ForEach-Object { Write-Host "  proc" $_.ProcessId $_.ParentProcessId $_.CommandLine }
+        foreach ($log in "$env:LOCALAPPDATA\e2e-old-app.log", "server.log", "$env:LOCALAPPDATA\AppDataCleaner\updates\setup.log") {
+            Write-Host "  --- $log"; Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Last 60 | Out-Host
+        }
+        Get-Process AppDataCleaner-Setup* -ErrorAction SilentlyContinue | Stop-Process -Force
+    }
+    Start-Sleep 3
+    Stop-Process $server -Force
+    Remove-Item "$env:LOCALAPPDATA\AppDataCleaner\updates\setup.log" -ErrorAction SilentlyContinue
+} }
+Get-Process AppDataCleaner -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep 2
+Copy-Item old\AppDataCleaner.exe $exe -Force
 $server = Start-Process python "-m http.server 8765 --bind 127.0.0.1 --directory server" -PassThru -RedirectStandardError server.log -RedirectStandardOutput server.out
 try {
     $old = Start-Process $exe -PassThru

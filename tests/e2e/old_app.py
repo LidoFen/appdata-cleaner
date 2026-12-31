@@ -3,6 +3,9 @@
 update.ps1 builds it like the released exe. It presses its own update button.
 """
 
+import os
+import time
+
 import version
 
 version.VERSION = "0.0.1"
@@ -18,7 +21,17 @@ from PySide6.QtCore import QTimer  # noqa: E402
 appdata_cleaner.QMessageBox.exec = lambda self: appdata_cleaner.QMessageBox.Yes
 
 
+log = open(os.path.join(os.environ["LOCALAPPDATA"], "e2e-old-app.log"), "w", encoding="utf-8")
+seen = []
+
+
 def press_update():
+    for window in appdata_cleaner.QApplication.topLevelWidgets():
+        if isinstance(window, appdata_cleaner.MainWindow):
+            state = (window.update_btn.text(), window.update_btn.toolTip(), window.status_label.text())
+            if [state] != seen[-1:]:
+                seen.append(state)
+                print(time.strftime("%H:%M:%S"), *state, sep=" | ", file=log, flush=True)
     for window in appdata_cleaner.QApplication.topLevelWidgets():
         if isinstance(window, appdata_cleaner.MainWindow) and window.update_btn.text().startswith("Update to"):
             window.update_btn.click()

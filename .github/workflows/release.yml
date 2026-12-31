@@ -30,15 +30,35 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      # The tag decides the version shown in the window and the exe properties.
+      - name: Set the version from the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: python tools/set_version.py "$GITHUB_REF_NAME"
+
       # Same command as build.bat: one windowed file with the app icon.
       - name: Build exe
-        run: pyinstaller --onefile --windowed --name "AppDataCleaner" --icon=icon.ico --add-data "icon.ico;." --add-data "icon.png;." appdata_cleaner.py
+        run: pyinstaller --onefile --windowed --name "AppDataCleaner" --version-file=version_info.txt --icon=icon.ico --add-data "icon.ico;." --add-data "icon.png;." appdata_cleaner.py
 
       - name: Check the exe exists
         shell: pwsh
         run: |
           if (-not (Test-Path dist/AppDataCleaner.exe)) { throw "dist/AppDataCleaner.exe was not built" }
           Get-Item dist/AppDataCleaner.exe | Select-Object Name, Length
+          $shown = (Get-Item dist/AppDataCleaner.exe).VersionInfo.ProductVersion
+          $wanted = python -c "import version; print(version.VERSION)"
+          if ($shown.Trim() -ne $wanted) { throw "exe says version '$shown', expected '$wanted'" }
+
+      # A crash at start-up (such as a module missing from the bundle) ends the process.
+      - name: Check the exe starts
+        shell: pwsh
+        run: |
+          $app = Start-Process dist/AppDataCleaner.exe -PassThru
+          Start-Sleep -Seconds 20
+          if ($app.HasExited) { throw "the app closed by itself, exit code $($app.ExitCode)" }
+          $titles = (Get-Process AppDataCleaner).MainWindowTitle -join ""
+          if ($titles.Trim() -ne "AppData Cleaner") { throw "unexpected window: '$titles'" }
+          Get-Process AppDataCleaner | Stop-Process -Force
 
       - uses: actions/upload-artifact@v4
         with:

@@ -3,9 +3,9 @@
 
 import ctypes
 import os
-import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 
@@ -43,15 +43,16 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QStackedWidget,
-    QStyle,
     QStyledItemDelegate,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
+import cleaner
 import theme
-from scanner import Scanner, default_bases, to_long_path
+from scanner import Scanner, default_bases
+from version import VERSION
 
 
 def human(n: int) -> str:
@@ -64,7 +65,7 @@ def plural(n: int, word: str) -> str:
 
 # ----------------------------------------------------------------- workers
 class ScanWorker(QThread):
-    # batch of (path, size_human, size_bytes, kind, newest_mtime, files)
+    # batch of (path, size_human, size_bytes, kind, newest_mtime, files, caution)
     items_found = Signal(list)
     progress = Signal(int)  # items found so far
     current_path = Signal(str)  # folder being read
@@ -93,7 +94,7 @@ class ScanWorker(QThread):
 
     def _on_item(self, item):
         self._batch.append((item.path, human(item.size), int(item.size), item.kind,
-                            float(getattr(item, "newest_mtime", 0.0)), int(item.files)))
+                            float(getattr(item, "newest_mtime", 0.0)), int(item.files), item.caution))
         if time.perf_counter() - self._last_flush >= self.BATCH_SECONDS:
             self._flush()
 
@@ -109,67 +110,33 @@ class ScanWorker(QThread):
             self.progress.emit(self.stats.items)
 
 
-def move_to_recycle_bin(path: str) -> None:
-    """Send one file or folder to the Windows Recycle Bin, or raise OSError."""
-    if sys.platform != "win32":
-        raise OSError("The Recycle Bin is only available on Windows")
-    from ctypes import wintypes
-
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", wintypes.HWND),
-            ("wFunc", wintypes.UINT),
-            ("pFrom", wintypes.LPCWSTR),
-            ("pTo", wintypes.LPCWSTR),
-            ("fFlags", ctypes.c_uint16),
-            ("fAnyOperationsAborted", wintypes.BOOL),
-            ("hNameMappings", ctypes.c_void_p),
-            ("lpszProgressTitle", wintypes.LPCWSTR),
-        ]
-
-    FO_DELETE = 3
-    FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 0x4, 0x10, 0x40, 0x400
-    op = SHFILEOPSTRUCTW()
-    op.wFunc = FO_DELETE
-    op.pFrom = os.path.abspath(path) + "\0"  # the API wants a double-NUL list
-    op.fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI
-    result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-    if result != 0 or op.fAnyOperationsAborted:
-        raise OSError(f"Windows could not recycle it (code {result:#x})")
-
-
-def delete_permanently(path: str) -> None:
-    target = to_long_path(path)
-    if os.path.isdir(target) and not os.path.islink(target):
-        shutil.rmtree(target, ignore_errors=True)
-    else:
-        os.remove(target)
-
-
 class DeleteWorker(QThread):
-    progress = Signal(int)
-    finished = Signal(list, list)  # deleted paths, [(path, reason)] failed
+    progress = Signal(int)  # items handled so far
+    current_path = Signal(str)  # item being deleted
+    finished = Signal(list)  # [cleaner.Result] for every item that was tried
 
     def __init__(self, paths, permanent):
         super().__init__()
         self.paths = paths
         self.permanent = permanent
+        self._stop = threading.Event()
+
+    @property
+    def stopped(self):
+        return self._stop.is_set()
+
+    def stop(self):
+        self._stop.set()
 
     def run(self):
-        deleted, failed = [], []
-        remove = delete_permanently if self.permanent else move_to_recycle_bin
+        results = []
         for idx, p in enumerate(self.paths, 1):
-            try:
-                remove(p)
-            except OSError as e:
-                failed.append((p, e.strerror or str(e)))
-            else:
-                if os.path.lexists(to_long_path(p)):
-                    failed.append((p, "Some files are in use or protected"))
-                else:
-                    deleted.append(p)
+            if self.stopped:
+                break
+            self.current_path.emit(p)
+            results.append(cleaner.clean(p, self.permanent, self._stop.is_set))
             self.progress.emit(idx)
-        self.finished.emit(deleted, failed)
+        self.finished.emit(results)
 
 
 # ------------------------------------------------------------------- model
@@ -182,7 +149,13 @@ class Row:
     kind: str  # "dir" or "file"
     mtime: float = 0.0  # newest change inside, epoch seconds (0 = unknown)
     files: int = 1
+    caution: bool = False  # holds app data although it looks like a log
     checked: bool = False
+
+
+CAUTION_LABEL = "⚠ app data"
+CAUTION_TIP = ("Caution: despite its name this is not a log. An app keeps recently saved data in it,\n"
+               "so deleting it can lose settings or sign you out.")
 
 
 SORT_ROLE = Qt.UserRole + 1
@@ -239,7 +212,7 @@ class ResultsModel(QAbstractTableModel):
         col = index.column()
         if role == Qt.DisplayRole:
             if col == COL_NAME:
-                return row.name
+                return f"{CAUTION_LABEL}  ·  {row.name}" if row.caution else row.name
             if col == COL_LOCATION:
                 return row.location
             if col == COL_CHANGED:
@@ -254,7 +227,7 @@ class ResultsModel(QAbstractTableModel):
             return self._icons[row.kind]
         elif role == Qt.ToolTipRole:
             if col in (COL_NAME, COL_LOCATION):
-                return row.path
+                return f"{row.path}\n\n{CAUTION_TIP}" if row.caution else row.path
             if col == COL_CHANGED and row.mtime:
                 return datetime.fromtimestamp(row.mtime).strftime("%Y-%m-%d %H:%M")
             if col == COL_SIZE:
@@ -309,9 +282,9 @@ class ResultsModel(QAbstractTableModel):
             return
         first = len(self.rows)
         self.beginInsertRows(QModelIndex(), first, first + len(batch) - 1)
-        for path, _, size, kind, mtime, files in batch:
+        for path, _, size, kind, mtime, files, caution in batch:
             self.rows.append(Row(path, os.path.basename(path), self.location_of(path),
-                                 size, kind, mtime, files))
+                                 size, kind, mtime, files, caution))
             self.total_bytes += size
             self.dir_count += kind == "dir"
         self.endInsertRows()
@@ -338,11 +311,20 @@ class ResultsModel(QAbstractTableModel):
     def checked_paths(self):
         return [r.path for r in self.rows if r.checked]
 
-    def remove_paths(self, paths):
-        gone = set(paths)
-        if not gone:
+    def apply_results(self, results):
+        """Update the list after a delete: drop what is gone, resize what is left."""
+        if not results:
             return
+        gone = {r.path for r in results if r.left is None}
+        left = {r.path: r for r in results if r.left is not None}
         self.beginResetModel()
+        for row in self.rows:
+            result = left.get(row.path)
+            if result:
+                row.size, row.files = result.left.size, result.left.files
+                row.mtime = result.left.newest_mtime
+                if result.expected:
+                    row.checked = False  # emptied as far as possible
         self.rows = [r for r in self.rows if r.path not in gone]
         self.total_bytes = sum(r.size for r in self.rows)
         self.checked_bytes = sum(r.size for r in self.rows if r.checked)
@@ -358,12 +340,13 @@ class ResultsModel(QAbstractTableModel):
 
 
 class FilterProxy(QSortFilterProxyModel):
-    """Text filter on the full path, plus an All / Folders / Files filter."""
+    """Text filter on the full path, plus All / Folders / Files and age filters."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.kind = None  # None, "dir" or "file"
         self.needle = ""
+        self.changed_before = None  # epoch seconds: hide anything changed since
         self.setSortRole(SORT_ROLE)
 
     def _refilter(self, apply):
@@ -381,10 +364,17 @@ class FilterProxy(QSortFilterProxyModel):
     def set_kind(self, kind):
         self._refilter(lambda: setattr(self, "kind", kind))
 
+    def set_min_age(self, days):
+        """Only show items where nothing changed for this many days (0 = any)."""
+        limit = time.time() - days * 86400 if days else None
+        self._refilter(lambda: setattr(self, "changed_before", limit))
+
     def filterAcceptsRow(self, source_row, source_parent):
         row = self.sourceModel().rows[source_row]
         if self.kind and row.kind != self.kind:
             return False
+        if self.changed_before is not None and not 0 < row.mtime <= self.changed_before:
+            return False  # too recent, or age unknown
         return not self.needle or self.needle in row.path.lower()
 
 
@@ -439,6 +429,8 @@ class StatCard(QFrame):
 
 class MainWindow(QMainWindow):
     DEPTHS = [0, 1, 2, 3, 4, 5, 6, 8, 10]
+    AGES = [("Any age", 0), ("Unchanged 7+ days", 7), ("Unchanged 30+ days", 30),
+            ("Unchanged 90+ days", 90), ("Unchanged 1+ year", 365)]
 
     def __init__(self):
         super().__init__()
@@ -482,7 +474,13 @@ class MainWindow(QMainWindow):
     def _build_header(self):
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        titles.addWidget(_label("AppData Cleaner", "title"))
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        name_row.addWidget(_label("AppData Cleaner", "title"))
+        self.version_label = _label(f"v{VERSION}", "muted")
+        name_row.addWidget(self.version_label, 0, Qt.AlignBottom)
+        name_row.addStretch()
+        titles.addLayout(name_row)
         titles.addWidget(_label("Finds cache, temp, log and crash-dump folders and files "
                                 "in Roaming, Local and LocalLow.", "subtitle"))
 
@@ -540,6 +538,13 @@ class MainWindow(QMainWindow):
             kinds.addWidget(b)
         self.kind_group.idClicked.connect(self._on_kind)
 
+        self.age_combo = QComboBox()
+        for text, days in self.AGES:
+            self.age_combo.addItem(text, days)
+        self.age_combo.setToolTip("Only show items where nothing inside changed for this long")
+        self.age_combo.currentIndexChanged.connect(
+            lambda _i: self.proxy.set_min_age(self.age_combo.currentData()))
+
         self.select_all_btn = QPushButton("Select all")
         self.select_all_btn.setObjectName("flat")
         self.select_all_btn.setToolTip("Tick every item shown")
@@ -552,6 +557,7 @@ class MainWindow(QMainWindow):
         row.setSpacing(10)
         row.addWidget(self.filter_edit, 1)
         row.addLayout(kinds)
+        row.addWidget(self.age_combo)
         row.addStretch()
         row.addWidget(self.select_all_btn)
         row.addWidget(self.deselect_all_btn)
@@ -640,7 +646,7 @@ class MainWindow(QMainWindow):
 
     def _build_shortcuts(self):
         QShortcut(QKeySequence(Qt.Key_F5), self, self.start_scan)
-        QShortcut(QKeySequence(Qt.Key_Escape), self, self.stop_scan)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self.stop)
         QShortcut(QKeySequence.Find, self, lambda: (self.filter_edit.setFocus(), self.filter_edit.selectAll()))
         QShortcut(QKeySequence.Delete, self.table, self.start_delete, context=Qt.WidgetShortcut)
         QShortcut(QKeySequence(Qt.Key_Space), self.table, self.toggle_selected_rows, context=Qt.WidgetShortcut)
@@ -662,9 +668,12 @@ class MainWindow(QMainWindow):
 
     def _set_busy(self, busy):
         scanning = self._scanning()
-        self.scan_btn.setText("Stop" if scanning else "Scan")
-        self.scan_btn.setToolTip("Stop the scan (Esc)" if scanning else "Scan (F5)")
-        self.scan_btn.setEnabled(not self._deleting())
+        deleting = self._deleting()
+        self.scan_btn.setText("Stop" if scanning or deleting else "Scan")
+        self.scan_btn.setToolTip("Stop the scan (Esc)" if scanning
+                                 else "Stop deleting (Esc)" if deleting else "Scan (F5)")
+        self.scan_btn.setEnabled(True)
+        self.permanent_box.setEnabled(not deleting)
         self.depth_combo.setEnabled(not busy)
         has_rows = self.model.rowCount() > 0
         self.select_all_btn.setEnabled(not busy and has_rows)
@@ -715,10 +724,18 @@ class MainWindow(QMainWindow):
 
     # -- scanning -------------------------------------------------------------
     def toggle_scan(self):
-        if self._scanning():
-            self.stop_scan()
+        if self._scanning() or self._deleting():
+            self.stop()
         else:
             self.start_scan()
+
+    def stop(self):
+        """Stop whatever is running: the scan or the delete."""
+        self.stop_scan()
+        if self._deleting():
+            self.delete_worker.stop()
+            self.scan_btn.setEnabled(False)
+            self.status_label.setText("Stopping…")
 
     def start_scan(self):
         if self._scanning() or self._deleting():
@@ -830,16 +847,27 @@ class MainWindow(QMainWindow):
             return
         permanent = self.permanent_box.isChecked()
         size = human(self.model.checked_bytes)
+        notes = []
+        visible = set(self._visible_rows())
+        hidden = sum(r.checked and i not in visible for i, r in enumerate(self.model.rows))
+        if hidden:
+            notes.append(f"{plural(hidden, 'ticked item')} not shown by the current filter will be deleted too.")
+        risky = sum(r.checked and r.caution for r in self.model.rows)
+        if risky:
+            notes.append(f"{plural(risky, 'ticked item')} marked “{CAUTION_LABEL}”: deleting "
+                         "can lose app settings or sign you out.")
         box = QMessageBox(self)
         box.setWindowTitle("Delete permanently" if permanent else "Move to Recycle Bin")
         if permanent:
             box.setIcon(QMessageBox.Warning)
             box.setText(f"Permanently delete {len(paths):,} items ({size})?")
-            box.setInformativeText("They will not go to the Recycle Bin. This cannot be undone.")
+            notes.insert(0, "They will not go to the Recycle Bin. This cannot be undone.")
         else:
             box.setIcon(QMessageBox.Question)
             box.setText(f"Move {len(paths):,} items ({size}) to the Recycle Bin?")
-            box.setInformativeText("You can restore them from the Recycle Bin until you empty it.")
+            notes.insert(0, "You can restore them from the Recycle Bin until you empty it. "
+                            "Anything Windows cannot recycle is left where it is.")
+        box.setInformativeText("\n\n".join(notes))
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
         box.setDefaultButton(QMessageBox.Cancel)
         box.button(QMessageBox.Yes).setText("Delete" if permanent else "Move to Recycle Bin")
@@ -851,30 +879,57 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Deleting {len(paths):,} items…")
         self.delete_worker = DeleteWorker(paths, permanent)
         self.delete_worker.progress.connect(self.progress_bar.setValue)
+        self.delete_worker.current_path.connect(self._show_deleting)
         self.delete_worker.finished.connect(self.deletion_finished)
         self.delete_worker.start()
         self._set_busy(True)
 
-    def deletion_finished(self, deleted, failed):
-        self.delete_worker.wait()
-        done = set(deleted)
-        freed = sum(r.size for r in self.model.rows if r.path in done)
-        self.model.remove_paths(deleted)
+    def _show_deleting(self, path):
+        if not self.delete_worker.stopped:
+            text = self.status_label.fontMetrics().elidedText(
+                f"Deleting {path}", Qt.ElideMiddle, max(200, self.status_label.width()))
+            self.status_label.setText(text)
+
+    def deletion_finished(self, results):
+        worker = self.delete_worker
+        worker.wait()
+        before = {r.path: r.size for r in self.model.rows}
+        # what is really gone, including the removed part of a half-deleted folder
+        freed = sum(max(0, before.get(r.path, 0) - (r.left.size if r.left else 0)) for r in results)
+        gone = sum(r.left is None for r in results)
+        busy_temp = [r for r in results if r.left and r.expected]
+        failed = [r for r in results if r.left and not r.expected and r.reason != cleaner.STOPPED]
+        self.model.apply_results(results)
         self._set_busy(False)
-        msg = f"Freed {human(freed)} from {len(deleted):,} items."
+
+        msg = "Stopped. " if worker.stopped else ""
+        if not gone and not freed:
+            msg += "Nothing was deleted."
+        elif worker.permanent:
+            msg += f"Freed {human(freed)}. Deleted {plural(gone, 'item')}."
+        else:
+            msg += (f"Moved {human(freed)} to the Recycle Bin ({plural(gone, 'item')}). "
+                    "Empty it to free the space.")
+        if busy_temp:
+            msg += f" Temp files in use were kept ({human(sum(r.left.size for r in busy_temp))})."
         if failed:
             msg += f" {len(failed):,} could not be fully deleted."
         self.status_label.setText(msg)
+        self.status_label.setToolTip(msg)
         self.update_totals()
         if failed:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Warning)
             box.setWindowTitle("Some items were not deleted")
-            box.setText(f"{len(failed):,} items could not be fully deleted. They stay ticked in the list.")
-            box.setInformativeText("Files may be in use by a running app. Close it and try again"
-                                   + ("." if self.permanent_box.isChecked()
-                                      else ", or tick “Delete permanently” for items the Recycle Bin refuses."))
-            box.setDetailedText("\n".join(f"{p}\n    {reason}" for p, reason in failed))
+            box.setText(f"{plural(len(failed), 'item')} could not be fully deleted and "
+                        f"{'stays' if len(failed) == 1 else 'stay'} ticked in the list.")
+            tips = ["Files may be in use by a running app. Close it and try again."]
+            if not worker.permanent:
+                tips.append("Tick “Delete permanently” for items the Recycle Bin refuses.")
+            if sys.platform == "win32" and not is_admin():
+                tips.append("Protected files may need the app to be run as administrator.")
+            box.setInformativeText(" ".join(tips))
+            box.setDetailedText("\n".join(f"{r.path}\n    {r.reason}" for r in failed))
             box.exec()
 
     # -- window -------------------------------------------------------------
@@ -884,11 +939,12 @@ class MainWindow(QMainWindow):
             self.scan_worker.stop()
             self.scan_worker.wait(3000)
         if self._deleting():
+            self.delete_worker.stop()
             self.delete_worker.wait()
         super().closeEvent(event)
 
 
-# ----------------- Admin rights on Windows ------------------------------
+# ------------------------------------------------------------------ startup
 
 def is_admin():
     try:
@@ -976,35 +1032,12 @@ def set_window_app_id(window) -> bool:
         return False
 
 
-def show_admin_error():
-    app = make_app()
-    theme.apply(app)
-    msg = QMessageBox()
-    msg.setWindowTitle("Administrator Required")
-    msg.setIcon(QMessageBox.Critical)
-    msg.setText("This application requires Administrator privileges to clean AppData folders.")
-    msg.setInformativeText("Please run as Administrator and try again.")
-    msg.setStandardButtons(QMessageBox.Ok)
-    msg.exec()
-
-
 def main():
     if sys.platform == "win32":
         try:  # own taskbar entry and icon instead of python.exe's
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
         except Exception:
             pass
-    admin_status = is_admin()
-    if "--debug" in sys.argv:
-        app = make_app()
-        QMessageBox.information(None, "Debug Info",
-                                f"Platform: {sys.platform}\n"
-                                f"Admin Status: {admin_status}\n"
-                                f"Will show admin error: {sys.platform.startswith('win') and not admin_status}")
-    if sys.platform.startswith("win") and not admin_status:
-        show_admin_error()
-        sys.exit(1)
-
     app = make_app()
     window = MainWindow()
     set_window_app_id(window)  # before show(): the taskbar button is made then

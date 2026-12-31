@@ -29,10 +29,10 @@ REM Build the application
 echo Building executable...
 if exist "icon.ico" (
   echo Using icon: icon.ico
-  pyinstaller --onefile --windowed --name "AppDataCleaner" --icon=icon.ico --add-data "icon.ico;." --add-data "icon.png;." appdata_cleaner.py
+  pyinstaller --onefile --windowed --name "AppDataCleaner" --version-file=version_info.txt --icon=icon.ico --add-data "icon.ico;." --add-data "icon.png;." appdata_cleaner.py
   ) else (
   echo No icon file found, building without icon...
-  pyinstaller --onefile --windowed --name "AppDataCleaner" appdata_cleaner.py
+  pyinstaller --onefile --windowed --name "AppDataCleaner" --version-file=version_info.txt appdata_cleaner.py
 )
 
 REM Check if build was successful

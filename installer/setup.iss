@@ -37,8 +37,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-; Close a copy that is still open instead of failing on the locked file. Not
-; "force": that would also kill another program that is only reading the file.
+; For other programs that hold the file; PrepareToInstall closes the app itself.
+; Not "force": that would kill a program that is only reading the file.
 CloseApplications=yes
 RestartApplications=no
 Compression=lzma2
@@ -102,18 +102,35 @@ begin
   end;
 end;
 
-{ The updater starts this setup and then closes the app: give it time to finish
-  on its own. If it does not, CloseApplications closes it. }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function WaitForApp(Seconds: Integer): Boolean;
 var
   Tries: Integer;
 begin
-  Result := '';
-  Tries := 0;
-  while IsUpdate and AppIsRunning and (Tries < 60) do
+  Tries := Seconds * 4;
+  while AppIsRunning and (Tries > 0) do
   begin
     Sleep(250);
-    Tries := Tries + 1;
+    Tries := Tries - 1;
+  end;
+  Result := not AppIsRunning;
+end;
+
+{ The updater starts this setup and then closes its own window. Any other open
+  window is asked to close, as if its X was clicked, so a running delete stops
+  cleanly. CloseApplications cannot do this: a single-file PyInstaller app is
+  two processes, and Windows' Restart Manager fails to close them. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  if IsUpdate and WaitForApp(5) then
+    Exit;
+  if AppIsRunning then
+  begin
+    Log('Asking the open app to close');
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    WaitForApp(20);
   end;
 end;
 

@@ -121,7 +121,8 @@ def download(update: Update, progress=lambda percent: None, cancelled=lambda: Fa
 
 def install_command(setup: str) -> list:
     # /relaunch=1 is ours: installer/setup.iss starts the app again at the end
-    return [setup, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/relaunch=1"]
+    log = os.path.join(os.path.dirname(setup), "setup.log")
+    return [setup, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/relaunch=1", f"/LOG={log}"]
 
 
 def child_environment() -> dict:

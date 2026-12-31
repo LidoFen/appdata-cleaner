@@ -42,7 +42,7 @@ Copy-Item $setup server
     browser_download_url = "http://127.0.0.1:8765/AppDataCleaner-Setup.exe"
     digest = "sha256:" + (Get-FileHash $setup).Hash.ToLower() }) } |
     ConvertTo-Json -Depth 5 | Set-Content server\release.json -Encoding ascii
-$server = Start-Process python "-m http.server 8765 --bind 127.0.0.1 --directory server" -PassThru -WindowStyle Hidden
+$server = Start-Process python "-m http.server 8765 --bind 127.0.0.1 --directory server" -PassThru -RedirectStandardError server.log -RedirectStandardOutput server.out
 try {
     $old = Start-Process $exe -PassThru
     Assert (Wait-Until 90 { Same-File }) "the old version replaced itself with $version"
@@ -51,8 +51,24 @@ try {
     Start-Sleep -Seconds 5
     Assert (Get-Process AppDataCleaner -ErrorAction SilentlyContinue) "and stays open"
     Assert (Wait-Until 30 { -not (Test-Path "$env:LOCALAPPDATA\AppDataCleaner\updates\AppDataCleaner-Setup.exe") }) "the downloaded setup is cleaned up"
+} catch {
+    Write-Host "--- what was going on"
+    Get-CimInstance Win32_Process | Where-Object { $_.Name -like "AppDataCleaner*" -or $_.Name -like "unins*" } |
+        ForEach-Object { Write-Host $_.ProcessId $_.ParentProcessId $_.CommandLine }
+    Get-Process | Where-Object MainWindowTitle | ForEach-Object { Write-Host $_.Id $_.ProcessName ":" $_.MainWindowTitle }
+    Get-ChildItem "$env:LOCALAPPDATA\AppDataCleaner" -Recurse -File | ForEach-Object { Write-Host $_.FullName $_.Length }
+    foreach ($log in "server.log", "$env:LOCALAPPDATA\AppDataCleaner\updates\setup.log") {
+        Write-Host "--- $log"
+        Get-Content $log -ErrorAction SilentlyContinue | Out-Host
+    }
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $size = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $image = New-Object System.Drawing.Bitmap $size.Width, $size.Height
+    [System.Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)
+    $image.Save("$PWD\failure.png")
+    throw
 } finally {
-    Stop-Process $server -Force
+    Stop-Process $server -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "--- uninstall while the app is open"
